@@ -1,8 +1,10 @@
+import base64
 import json
 import mimetypes
 import os
 import re
 import ssl
+import tempfile
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -366,6 +368,44 @@ def extract_chapters_from_info(info: dict, total_duration: float, manual_trackli
     return parse_chapters_from_text(info.get("description") or "", total_duration)
 
 
+def get_cookiefile_path():
+    """Trả về đường dẫn cookies.txt từ tệp nội bộ hoặc biến môi trường Render (YOUTUBE_COOKIES / YOUTUBE_COOKIES_B64)."""
+    local_file = BASE_DIR / "cookies.txt"
+    if local_file.exists() and local_file.stat().st_size > 20:
+        return str(local_file)
+
+    raw_cookies = os.environ.get("YOUTUBE_COOKIES") or ""
+    if not raw_cookies.strip():
+        b64_cookies = os.environ.get("YOUTUBE_COOKIES_B64") or ""
+        if b64_cookies.strip():
+            try:
+                raw_cookies = base64.b64decode(b64_cookies.strip()).decode("utf-8", errors="replace")
+            except Exception:
+                raw_cookies = ""
+
+    if raw_cookies.strip():
+        normalized = raw_cookies.replace("\\r\\n", "\n").replace("\\n", "\n").strip() + "\n"
+        tmp_path = Path(tempfile.gettempdir()) / "yt_cookies_runtime.txt"
+        tmp_path.write_text(normalized, encoding="utf-8")
+        try:
+            os.chmod(tmp_path, 0o600)
+        except Exception:
+            pass
+        return str(tmp_path)
+    return None
+
+
+def format_ytdlp_error(exc: Exception) -> str:
+    msg = str(exc)
+    if "not a bot" in msg.lower() or "sign in to confirm" in msg.lower():
+        return (
+            "YouTube yêu cầu xác thực tài khoản do IP máy chủ Cloud bị hạn chế. "
+            "Hãy xuất cookies.txt của YouTube (nên dùng tab ẩn danh/tài khoản phụ) "
+            "và dán vào biến môi trường YOUTUBE_COOKIES trên Render Dashboard."
+        )
+    return f"Không tách được âm thanh: {msg}"
+
+
 def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklist: str = ""):
     """Dùng yt-dlp tách link âm thanh gốc (.m4a/.webm) từ YouTube hoặc Facebook video công khai."""
     if yt_dlp is None:
@@ -383,6 +423,9 @@ def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklis
         "no_warnings": True,
         "skip_download": True,
     }
+    cookie_path = get_cookiefile_path()
+    if cookie_path:
+        ydl_opts["cookiefile"] = cookie_path
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(clean_url, download=False)
@@ -493,6 +536,9 @@ def extract_youtube_playlist(url: str, max_items: int = 30):
         "skip_download": True,
         "playlistend": max_items,
     }
+    cookie_path = get_cookiefile_path()
+    if cookie_path:
+        ydl_opts["cookiefile"] = cookie_path
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(clean_url, download=False)
@@ -625,7 +671,7 @@ class ChristmasMusicHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if path == "/api/health":
-            return self.send_json(200, {"ok": True, "ytDlp": yt_dlp is not None})
+            return self.send_json(200, {"ok": True, "ytDlp": yt_dlp is not None, "hasCookies": bool(get_cookiefile_path())})
 
         if path == "/api/playlist":
             if not self.is_direct_local_request():
@@ -650,7 +696,7 @@ class ChristmasMusicHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self.send_json(400, {"error": str(exc)})
             except Exception as exc:
-                return self.send_json(500, {"error": f"Không tách được âm thanh: {exc}"})
+                return self.send_json(500, {"error": format_ytdlp_error(exc)})
 
         if path == "/api/audio-proxy":
             qs = urllib.parse.parse_qs(parsed.query)
@@ -690,7 +736,7 @@ class ChristmasMusicHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self.send_json(400, {"error": str(exc)})
             except Exception as exc:
-                return self.send_json(500, {"error": f"Không tách được âm thanh: {exc}"})
+                return self.send_json(500, {"error": format_ytdlp_error(exc)})
 
         if path == "/api/playlist":
             try:
