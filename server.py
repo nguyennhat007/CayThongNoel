@@ -3,7 +3,9 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import ssl
+import sysconfig
 import tempfile
 import urllib.parse
 import urllib.request
@@ -395,6 +397,48 @@ def get_cookiefile_path():
     return None
 
 
+def detect_js_runtimes():
+    """Tìm JS runtime (deno / node / bun / quickjs) để yt-dlp giải thử thách chữ ký YouTube."""
+    scripts_dir = sysconfig.get_path("scripts") or ""
+    candidates = [
+        ("deno", "deno"),
+        ("node", "node"),
+        ("bun", "bun"),
+        ("quickjs", "qjs"),
+    ]
+    for rt_key, exe_name in candidates:
+        found = shutil.which(exe_name)
+        if not found and scripts_dir:
+            for ext in ("", ".exe"):
+                cand = Path(scripts_dir) / f"{exe_name}{ext}"
+                if cand.is_file():
+                    found = str(cand)
+                    break
+        if found:
+            return ({rt_key: {"path": found}}, rt_key)
+    return (None, None)
+
+
+def build_base_ydl_opts(cookie_path=None, youtube_clients=None):
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "remote_components": ["ejs:github"],
+        "extractor_args": {
+            "youtubetab": {"skip": ["authcheck"]},
+        },
+    }
+    if youtube_clients:
+        opts["extractor_args"]["youtube"] = {"player_client": youtube_clients}
+    js_runtimes, _ = detect_js_runtimes()
+    if js_runtimes:
+        opts["js_runtimes"] = js_runtimes
+    if cookie_path:
+        opts["cookiefile"] = cookie_path
+    return opts
+
+
 def format_ytdlp_error(exc: Exception) -> str:
     msg = str(exc)
     if "not a bot" in msg.lower() or "sign in to confirm" in msg.lower():
@@ -415,20 +459,26 @@ def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklis
         raise ValueError("Link không phải URL YouTube hoặc Facebook hợp lệ.")
 
     is_facebook = bool(re.search(r"(facebook\.com|fb\.watch)", clean_url, re.IGNORECASE))
+    cookie_path = None if is_facebook else get_cookiefile_path()
 
-    ydl_opts = {
-        "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-    }
-    cookie_path = get_cookiefile_path()
-    if cookie_path:
-        ydl_opts["cookiefile"] = cookie_path
+    # Khi có cookie trên Render, ưu tiên tv + web_safari + mweb + web kèm deno/node EJS solver
+    clients = ["tv", "web_safari", "mweb", "web"] if (cookie_path and not is_facebook) else None
+    ydl_opts = build_base_ydl_opts(cookie_path=cookie_path, youtube_clients=clients)
+    ydl_opts["format"] = "bestaudio/best"
+    ydl_opts["noplaylist"] = True
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(clean_url, download=False)
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(clean_url, download=False)
+    except Exception as first_exc:
+        if "requested format is not available" in str(first_exc).lower() and not is_facebook:
+            fallback_opts = build_base_ydl_opts(cookie_path=cookie_path, youtube_clients=None)
+            fallback_opts["format"] = "best"
+            fallback_opts["noplaylist"] = True
+            with yt_dlp.YoutubeDL(fallback_opts) as ydl:
+                info = ydl.extract_info(clean_url, download=False)
+        else:
+            raise
 
     if not info:
         raise RuntimeError("Không lấy được thông tin từ video này.")
@@ -439,14 +489,18 @@ def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklis
         f for f in formats
         if f.get("url") and f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none")
     ]
-    if audio_only:
+    playable_audio = audio_only or [
+        f for f in formats
+        if f.get("url") and f.get("acodec") not in (None, "none")
+    ]
+    if playable_audio:
         def score_fmt(f):
             ext = (f.get("ext") or "").lower()
             ext_rank = 2 if ext == "m4a" else (1 if ext == "webm" else 0)
             abr = f.get("abr") or f.get("tbr") or 0
             return (ext_rank, abr)
 
-        chosen = max(audio_only, key=score_fmt)
+        chosen = max(playable_audio, key=score_fmt)
 
     audio_url = (chosen or info).get("url")
     if not audio_url:
@@ -529,16 +583,10 @@ def extract_youtube_playlist(url: str, max_items: int = 30):
     if not MEDIA_URL_RE.match(clean_url):
         raise ValueError("Link không phải URL YouTube hoặc Facebook hợp lệ.")
 
-    ydl_opts = {
-        "extract_flat": "in_playlist",
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "playlistend": max_items,
-    }
     cookie_path = get_cookiefile_path()
-    if cookie_path:
-        ydl_opts["cookiefile"] = cookie_path
+    ydl_opts = build_base_ydl_opts(cookie_path=cookie_path)
+    ydl_opts["extract_flat"] = "in_playlist"
+    ydl_opts["playlistend"] = max_items
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(clean_url, download=False)
@@ -671,7 +719,13 @@ class ChristmasMusicHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if path == "/api/health":
-            return self.send_json(200, {"ok": True, "ytDlp": yt_dlp is not None, "hasCookies": bool(get_cookiefile_path())})
+            _, js_rt = detect_js_runtimes()
+            return self.send_json(200, {
+                "ok": True,
+                "ytDlp": yt_dlp is not None,
+                "hasCookies": bool(get_cookiefile_path()),
+                "jsRuntime": js_rt,
+            })
 
         if path == "/api/playlist":
             if not self.is_direct_local_request():
