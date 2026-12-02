@@ -2833,7 +2833,7 @@
         }
 
         function isExternalStreamTrack(track) {
-            return Boolean(track && (track.type === 'youtube' || track.type === 'fb'));
+            return Boolean(track && (track.type === 'yt' || track.type === 'youtube' || track.type === 'fb'));
         }
 
         if (toggleTracklistBtn && manualTracklistBox) {
@@ -3394,17 +3394,20 @@
             return track.audioUrl;
         }
 
-        async function selectTrack(idx, autoPlay) {
+        async function selectTrack(idx, autoPlay, forceRefresh = false) {
             if (idx < 0 || idx >= playlist.length) return;
             currentTrackIndex = idx;
             chapterAdvanceLocked = false;
             const track = playlist[idx];
-            retryAttemptState = { trackId: track.id, refreshed: false, proxied: false };
+            retryAttemptState = { trackId: track.id, refreshed: Boolean(forceRefresh), proxied: false };
 
-            // Nếu link âm thanh gốc YouTube / Facebook đã hết hạn, tự động tách lại link mới cho cả các chapter dùng chung sourceUrl
-            if (isExternalStreamTrack(track) && track.sourceUrl && (!track.audioUrl || isYouTubeUrlExpired(track.audioUrl))) {
+            // Nếu link âm thanh gốc YouTube / Facebook trống, hết hạn hoặc bị lỗi -> tự tách lại link mới
+            if (isExternalStreamTrack(track) && track.sourceUrl && (forceRefresh || !track.audioUrl || isYouTubeUrlExpired(track.audioUrl))) {
+                const prevIcon = audioPlayIcon.textContent;
+                audioPlayIcon.textContent = '⏳';
+                audioPlayIcon.classList.remove('ml-0.5');
                 try {
-                    setYtStatus('Đang làm mới luồng âm thanh...', false);
+                    setYtStatus('Đang tải luồng âm thanh...', false);
                     const fresh = await extractFromYouTubeApi(track.sourceUrl, 'single', '');
                     const freshUrl = fresh.audioUrl || (fresh.items && fresh.items[0] ? fresh.items[0].audioUrl : '');
                     if (freshUrl) {
@@ -3421,6 +3424,11 @@
                     savePlaylist();
                 } catch (err) {
                     setYtStatus(err.message, true);
+                } finally {
+                    if (bgAudio.paused) {
+                        audioPlayIcon.textContent = prevIcon === '⏸' ? '▶' : (prevIcon === '⏳' ? '▶' : prevIcon);
+                        if (audioPlayIcon.textContent === '▶') audioPlayIcon.classList.add('ml-0.5');
+                    }
                 }
             }
 
@@ -3456,12 +3464,12 @@
             state.activeLyricIndex = 0;
             renderSideLyricsList();
 
-            // Tự thử tìm lyrics LRCLIB nếu là bài từ link ngoài chưa có lyrics
+            // Tự thử tìm lyrics LRCLIB bất đồng bộ để không làm chậm lúc tách link
             if (isExternalStreamTrack(track) && (!track.lyrics || track.lyrics.length === 0) && !track._checkedLyrics && location.protocol.startsWith('http')) {
                 track._checkedLyrics = true;
                 const cleanQ = (track.title || '').replace(/\([^)]*\)|\[[^\]]*\]/g, '').trim();
                 if (cleanQ) {
-                    fetch(`/api/lyrics?q=${encodeURIComponent(cleanQ)}&duration=${encodeURIComponent(durSec || 0)}`)
+                    fetch(`/api/lyrics?q=${encodeURIComponent(cleanQ)}&artist=${encodeURIComponent(track.artist || '')}&duration=${encodeURIComponent(durSec || 0)}&auto=1`)
                         .then(r => r.ok ? r.json() : null)
                         .then((data) => {
                             const hit = data?.results?.[0];
@@ -3491,10 +3499,18 @@
                 pendingSeekStart = null;
                 bgAudio.currentTime = startSec;
                 syncActiveLyric();
-            } else {
+            } else if (playableSrc) {
                 currentLoadedRawAudioUrl = track.audioUrl || '';
                 pendingSeekStart = startSec > 0 ? startSec : null;
-                bgAudio.src = playableSrc;
+                if (bgAudio.getAttribute('src') !== playableSrc) {
+                    bgAudio.src = playableSrc;
+                } else {
+                    bgAudio.load();
+                }
+            } else {
+                currentLoadedRawAudioUrl = '';
+                pendingSeekStart = null;
+                bgAudio.removeAttribute('src');
                 bgAudio.load();
             }
 
@@ -3504,9 +3520,13 @@
                 localStorage.setItem(ACTIVE_TRACK_KEY, track.id);
             }
 
-            if (autoPlay) {
+            if (autoPlay && playableSrc) {
                 ensureWebAudio();
-                bgAudio.play().catch(() => {});
+                bgAudio.play().catch((err) => {
+                    if (err && err.name === 'NotAllowedError') {
+                        setYtStatus('Nhấn nút ▶ để phát nhạc.', false);
+                    }
+                });
             }
         }
 
@@ -3838,12 +3858,26 @@
 
         audioPlayBtn.addEventListener('click', () => {
             ensureWebAudio();
-            if (!bgAudio.src && playlist.length > 0) {
-                selectTrack(currentTrackIndex, true);
+            const activeTrack = playlist[currentTrackIndex];
+            const rawSrcAttr = bgAudio.getAttribute('src') || '';
+            const needsRefresh = Boolean(
+                activeTrack && (
+                    !rawSrcAttr ||
+                    bgAudio.error ||
+                    bgAudio.networkState === HTMLMediaElement.NETWORK_NO_SOURCE ||
+                    (isExternalStreamTrack(activeTrack) && (!activeTrack.audioUrl || isYouTubeUrlExpired(activeTrack.audioUrl)))
+                )
+            );
+            if (needsRefresh) {
+                selectTrack(currentTrackIndex, true, Boolean(bgAudio.error));
                 return;
             }
             if (bgAudio.paused) {
-                bgAudio.play().catch(() => {});
+                bgAudio.play().catch((err) => {
+                    if (err && err.name !== 'AbortError' && activeTrack) {
+                        selectTrack(currentTrackIndex, true, true);
+                    }
+                });
             } else {
                 bgAudio.pause();
             }
@@ -3904,9 +3938,19 @@
             const track = playlist[currentTrackIndex];
             if (!track || !isExternalStreamTrack(track)) return;
 
+            const currentAttr = bgAudio.getAttribute('src') || '';
+            if (!retryAttemptState.proxied && track.audioUrl && location.protocol.startsWith('http') && !currentAttr.startsWith('/api/audio-proxy')) {
+                retryAttemptState.proxied = true;
+                pendingSeekStart = getTrackStart(track) > 0 ? getTrackStart(track) : null;
+                bgAudio.src = `/api/audio-proxy?url=${encodeURIComponent(track.audioUrl)}`;
+                bgAudio.play().catch(() => {});
+                return;
+            }
+
             if (!retryAttemptState.refreshed && track.sourceUrl && location.protocol.startsWith('http')) {
                 retryAttemptState.refreshed = true;
                 try {
+                    setYtStatus('Đang tải lại luồng âm thanh...', false);
                     const fresh = await extractFromYouTubeApi(track.sourceUrl, 'single', '');
                     const freshUrl = fresh.audioUrl || '';
                     if (freshUrl) {
@@ -3920,19 +3964,15 @@
                         currentLoadedRawAudioUrl = freshUrl;
                         pendingSeekStart = getTrackStart(track) > 0 ? getTrackStart(track) : null;
                         savePlaylist();
+                        setYtStatus('');
                         bgAudio.src = getPlayableAudioSrc(track);
                         bgAudio.play().catch(() => {});
+                        return;
                     }
-                    return;
-                } catch { /* thử fallback proxy */ }
+                } catch { /* báo lỗi bên dưới */ }
             }
 
-            if (!retryAttemptState.proxied && track.audioUrl && location.protocol.startsWith('http')) {
-                retryAttemptState.proxied = true;
-                pendingSeekStart = getTrackStart(track) > 0 ? getTrackStart(track) : null;
-                bgAudio.src = `/api/audio-proxy?url=${encodeURIComponent(track.audioUrl)}`;
-                bgAudio.play().catch(() => {});
-            }
+            setYtStatus('Không phát được luồng nhạc này. Hãy bấm nút ▶ để thử tải lại.', true);
         });
 
         bgAudio.addEventListener('loadedmetadata', () => {

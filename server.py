@@ -1,4 +1,5 @@
 import base64
+import importlib.util
 import json
 import mimetypes
 import os
@@ -7,6 +8,8 @@ import shutil
 import ssl
 import sysconfig
 import tempfile
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -397,6 +400,9 @@ def get_cookiefile_path():
     return None
 
 
+HAS_LOCAL_EJS = importlib.util.find_spec("yt_dlp_ejs") is not None
+
+
 def detect_js_runtimes():
     """Tìm JS runtime (deno / node / bun / quickjs) để yt-dlp giải thử thách chữ ký YouTube."""
     scripts_dir = sysconfig.get_path("scripts") or ""
@@ -424,11 +430,12 @@ def build_base_ydl_opts(cookie_path=None, youtube_clients=None):
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
-        "remote_components": ["ejs:github"],
         "extractor_args": {
             "youtubetab": {"skip": ["authcheck"]},
         },
     }
+    if not HAS_LOCAL_EJS:
+        opts["remote_components"] = ["ejs:github"]
     if youtube_clients:
         opts["extractor_args"]["youtube"] = {"player_client": youtube_clients}
     js_runtimes, _ = detect_js_runtimes()
@@ -461,19 +468,19 @@ def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklis
     is_facebook = bool(re.search(r"(facebook\.com|fb\.watch)", clean_url, re.IGNORECASE))
     cookie_path = None if is_facebook else get_cookiefile_path()
 
-    # Khi có cookie trên Render, ưu tiên tv + web_safari + mweb + web kèm deno/node EJS solver
-    clients = ["tv", "web_safari", "mweb", "web"] if (cookie_path and not is_facebook) else None
-    ydl_opts = build_base_ydl_opts(cookie_path=cookie_path, youtube_clients=clients)
-    ydl_opts["format"] = "bestaudio/best"
+    # Dùng client mặc định của yt-dlp trước (nhanh + cho m4a/webm thuần), chỉ fallback sang mweb/tv khi lỗi format/reload
+    ydl_opts = build_base_ydl_opts(cookie_path=cookie_path, youtube_clients=None)
+    ydl_opts["format"] = "bestaudio[protocol^=http]/bestaudio/best[protocol^=http]/best"
     ydl_opts["noplaylist"] = True
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(clean_url, download=False)
     except Exception as first_exc:
-        if "requested format is not available" in str(first_exc).lower() and not is_facebook:
-            fallback_opts = build_base_ydl_opts(cookie_path=cookie_path, youtube_clients=None)
-            fallback_opts["format"] = "best"
+        err_lower = str(first_exc).lower()
+        if ("requested format is not available" in err_lower or "reload" in err_lower) and not is_facebook:
+            fallback_opts = build_base_ydl_opts(cookie_path=cookie_path, youtube_clients=["mweb", "tv"])
+            fallback_opts["format"] = "best[protocol^=http]/best"
             fallback_opts["noplaylist"] = True
             with yt_dlp.YoutubeDL(fallback_opts) as ydl:
                 info = ydl.extract_info(clean_url, download=False)
@@ -483,13 +490,26 @@ def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklis
     if not info:
         raise RuntimeError("Không lấy được thông tin từ video này.")
 
+    def is_direct_http_fmt(f):
+        proto = (f.get("protocol") or "").lower()
+        u = (f.get("url") or "").lower()
+        return proto in ("http", "https", "") and ".m3u8" not in u and "manifest.googlevideo.com" not in u
+
     chosen = None
     formats = info.get("formats") or []
+    direct_audio_only = [
+        f for f in formats
+        if is_direct_http_fmt(f) and f.get("url") and f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none")
+    ]
+    direct_playable = [
+        f for f in formats
+        if is_direct_http_fmt(f) and f.get("url") and f.get("acodec") not in (None, "none")
+    ]
     audio_only = [
         f for f in formats
         if f.get("url") and f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none")
     ]
-    playable_audio = audio_only or [
+    playable_audio = direct_audio_only or direct_playable or audio_only or [
         f for f in formats
         if f.get("url") and f.get("acodec") not in (None, "none")
     ]
@@ -549,14 +569,10 @@ def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklis
                 "items": items,
             }
 
-    # Thứ tự lấy lời đồng bộ: Phụ đề thủ công -> LRCLIB -> Phụ đề tự động
+    # Chỉ lấy phụ đề thủ công có sẵn ngay (nhanh); lời LRCLIB sẽ do frontend gọi bất đồng bộ qua /api/lyrics để không làm chậm lúc tách link
     lyrics = []
     if info.get("subtitles"):
         lyrics = extract_youtube_captions(info, auto_only=False)
-    if not lyrics:
-        lyrics = fetch_best_lrclib_lyrics(title, artist, duration)
-    if not lyrics and info.get("automatic_captions"):
-        lyrics = extract_youtube_captions(info, auto_only=True)
 
     return {
         "kind": "single",
@@ -736,8 +752,14 @@ class ChristmasMusicHandler(BaseHTTPRequestHandler):
         if path == "/api/lyrics":
             qs = urllib.parse.parse_qs(parsed.query)
             q = (qs.get("q") or [""])[0]
+            artist = (qs.get("artist") or [""])[0]
             dur = float((qs.get("duration") or ["0"])[0] or 0)
-            results = search_lrclib(q, duration=dur, limit=8)
+            auto_mode = (qs.get("auto") or ["0"])[0] == "1"
+            if auto_mode:
+                best_lyrics = fetch_best_lrclib_lyrics(q, artist, dur)
+                results = [{"lyrics": best_lyrics, "durDiff": 0}] if best_lyrics else []
+            else:
+                results = search_lrclib(q, duration=dur, limit=8)
             return self.send_json(200, {"results": results})
 
         if path == "/api/youtube":
@@ -811,29 +833,57 @@ class ChristmasMusicHandler(BaseHTTPRequestHandler):
         if parsed.scheme not in ("http", "https") or not allowed:
             return self.send_json(400, {"error": "URL stream dự phòng không hợp lệ."})
 
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "*/*",
+        }
         if host.endswith(("fbcdn.net", "fbsbx.com")):
             headers["Referer"] = "https://www.facebook.com/"
         if "Range" in self.headers:
             headers["Range"] = self.headers["Range"]
 
-        req = urllib.request.Request(target_url, headers=headers)
+        headers_sent = False
         try:
-            with urllib.request.urlopen(req, context=get_ssl_context(), timeout=15) as upstream:
+            upstream = None
+            for attempt in range(3):
+                req = urllib.request.Request(target_url, headers=headers)
+                try:
+                    upstream = urllib.request.urlopen(req, context=get_ssl_context(), timeout=20)
+                    break
+                except urllib.error.HTTPError as retry_exc:
+                    if retry_exc.code == 403 and host.endswith("googlevideo.com") and attempt < 2:
+                        try:
+                            retry_exc.close()
+                        except Exception:
+                            pass
+                        time.sleep(0.35 * (attempt + 1))
+                        continue
+                    raise
+
+            with upstream:
                 self.send_response(upstream.status)
                 for h in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
                     val = upstream.headers.get(h)
                     if val:
                         self.send_header(h, val)
+                if not upstream.headers.get("Accept-Ranges"):
+                    self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
+                headers_sent = True
                 while True:
                     chunk = upstream.read(65536)
                     if not chunk:
                         break
                     self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return
+        except urllib.error.HTTPError as exc:
+            if not headers_sent:
+                self.send_json(exc.code, {"error": f"Luồng âm thanh trả về HTTP {exc.code}"})
         except Exception as exc:
-            self.send_json(502, {"error": f"Lỗi stream dự phòng: {exc}"})
+            if not headers_sent:
+                self.send_json(502, {"error": f"Lỗi stream dự phòng: {exc}"})
 
     def proxy_image(self, target_url: str):
         parsed = urllib.parse.urlparse(target_url)
