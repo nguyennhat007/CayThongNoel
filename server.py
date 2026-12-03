@@ -374,6 +374,90 @@ def extract_chapters_from_info(info: dict, total_duration: float, manual_trackli
     return parse_chapters_from_text(info.get("description") or "", total_duration)
 
 
+def normalize_cookies_content(raw_cookies: str):
+    """Chuẩn hóa cookies từ Netscape (.txt) hoặc JSON sang chuẩn Netscape 7 cột và thống kê an toàn."""
+    text = (raw_cookies or "").replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "\t").strip()
+    if not text:
+        return ("", {"cookieFormat": "none", "cookieLines": 0, "cookieAuthed": False})
+
+    out_lines = ["# Netscape HTTP Cookie File", "# Converted by server.py"]
+    names = set()
+    fmt = "netscape"
+
+    if text.startswith("[") or text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict) and isinstance(parsed.get("cookies"), list):
+                parsed = parsed["cookies"]
+            if isinstance(parsed, list):
+                fmt = "json"
+                for item in parsed:
+                    if not isinstance(item, dict):
+                        continue
+                    domain = str(item.get("domain") or "").strip()
+                    name = str(item.get("name") or "").strip()
+                    value = str(item.get("value") or "")
+                    if not domain or not name:
+                        continue
+                    flag = "TRUE" if domain.startswith(".") else "FALSE"
+                    path = str(item.get("path") or "/")
+                    secure = "TRUE" if item.get("secure") else "FALSE"
+                    exp = int(float(item.get("expirationDate") or item.get("expires") or 1893456000))
+                    http_only = bool(item.get("httpOnly"))
+                    dom_col = f"#HttpOnly_{domain}" if http_only and not domain.startswith("#HttpOnly_") else domain
+                    out_lines.append(f"{dom_col}\t{flag}\t{path}\t{secure}\t{exp}\t{name}\t{value}")
+                    names.add(name)
+        except Exception:
+            fmt = "invalid"
+
+    if fmt == "netscape":
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("#") and not line.startswith("#HttpOnly_"):
+                continue
+            cols = line.split("\t")
+            if len(cols) < 7:
+                # Phòng trường hợp copy/paste làm tab biến thành khoảng trắng
+                ws_cols = line.split(None, 6)
+                if len(ws_cols) == 7:
+                    cols = ws_cols
+                else:
+                    continue
+            out_lines.append("\t".join(cols[:7]))
+            names.add(cols[5].strip())
+
+    cookie_count = max(0, len(out_lines) - 2)
+    if cookie_count == 0:
+        return ("", {"cookieFormat": "invalid", "cookieLines": 0, "cookieAuthed": False})
+
+    has_login = "LOGIN_INFO" in names
+    has_sid = any(k in names for k in ("SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID", "SID"))
+    return ("\n".join(out_lines) + "\n", {
+        "cookieFormat": fmt,
+        "cookieLines": cookie_count,
+        "cookieAuthed": bool(has_login and has_sid),
+    })
+
+
+def get_cookie_meta():
+    local_file = BASE_DIR / "cookies.txt"
+    if local_file.exists() and local_file.stat().st_size > 20:
+        _, meta = normalize_cookies_content(local_file.read_text(encoding="utf-8", errors="replace"))
+        return meta
+    raw_cookies = os.environ.get("YOUTUBE_COOKIES") or ""
+    if not raw_cookies.strip():
+        b64_cookies = os.environ.get("YOUTUBE_COOKIES_B64") or ""
+        if b64_cookies.strip():
+            try:
+                raw_cookies = base64.b64decode(b64_cookies.strip()).decode("utf-8", errors="replace")
+            except Exception:
+                raw_cookies = ""
+    _, meta = normalize_cookies_content(raw_cookies)
+    return meta
+
+
 def get_cookiefile_path():
     """Trả về đường dẫn cookies.txt từ tệp nội bộ hoặc biến môi trường Render (YOUTUBE_COOKIES / YOUTUBE_COOKIES_B64)."""
     local_file = BASE_DIR / "cookies.txt"
@@ -389,8 +473,8 @@ def get_cookiefile_path():
             except Exception:
                 raw_cookies = ""
 
-    if raw_cookies.strip():
-        normalized = raw_cookies.replace("\\r\\n", "\n").replace("\\n", "\n").strip() + "\n"
+    normalized, meta = normalize_cookies_content(raw_cookies)
+    if normalized and meta["cookieLines"] > 0:
         tmp_path = Path(tempfile.gettempdir()) / "yt_cookies_runtime.txt"
         fd, staging = tempfile.mkstemp(prefix="yt_ck_", suffix=".txt", dir=tempfile.gettempdir())
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -429,28 +513,35 @@ def detect_js_runtimes():
     return (None, None)
 
 
-class _SilentYdlLogger:
+class _CaptureYdlLogger:
+    def __init__(self, sink=None):
+        self.sink = sink
+
     def debug(self, msg):
         pass
 
     def warning(self, msg):
-        pass
+        if self.sink is not None and msg:
+            self.sink.append(str(msg))
 
     def error(self, msg):
-        pass
+        if self.sink is not None and msg:
+            self.sink.append(str(msg))
 
 
-def build_base_ydl_opts(cookie_path=None, youtube_clients=None, player_skip=None, silent=False):
+def build_base_ydl_opts(cookie_path=None, youtube_clients=None, player_skip=None, silent=False, log_sink=None):
     opts = {
         "quiet": True,
-        "no_warnings": True,
+        "no_warnings": log_sink is None,
         "skip_download": True,
         "extractor_args": {
             "youtubetab": {"skip": ["authcheck"]},
         },
     }
-    if silent:
-        opts["logger"] = _SilentYdlLogger()
+    if log_sink is not None:
+        opts["logger"] = _CaptureYdlLogger(log_sink)
+    elif silent:
+        opts["logger"] = _CaptureYdlLogger(None)
     if not HAS_LOCAL_EJS:
         opts["remote_components"] = ["ejs:github"]
     if youtube_clients or player_skip:
@@ -471,6 +562,8 @@ def build_base_ydl_opts(cookie_path=None, youtube_clients=None, player_skip=None
 def format_ytdlp_error(exc: Exception) -> str:
     msg = str(exc)
     low = msg.lower()
+    if "429" in low or "too many requests" in low:
+        return "YouTube đang giới hạn tần suất (HTTP 429) trên IP máy chủ Render. Hãy đợi vài phút rồi thử lại."
     if "not a bot" in low or "sign in to confirm" in low or "cookies are no longer valid" in low:
         return (
             "YouTube yêu cầu xác thực lại hoặc cookie đã hết hạn/bị YouTube xoay phiên. "
@@ -478,10 +571,19 @@ def format_ytdlp_error(exc: Exception) -> str:
             "và dán đè vào biến YOUTUBE_COOKIES trên Render Dashboard."
         )
     if "failed to extract any player response" in low:
+        meta = get_cookie_meta()
+        if meta["cookieFormat"] == "invalid":
+            return (
+                "YOUTUBE_COOKIES trên Render chưa đúng định dạng Netscape/JSON nên bị bỏ qua. "
+                "Hãy xuất lại bằng Get cookies.txt LOCALLY và dán lại vào YOUTUBE_COOKIES."
+            )
+        detail = ""
+        if " | " in msg:
+            detail = " [" + msg.split(" | ", 1)[1][:180] + "]"
         return (
-            "YouTube tạm thời chặn lấy dữ liệu phát từ IP máy chủ Render (hoặc YOUTUBE_COOKIES đã bị vô hiệu hóa). "
+            "YouTube chặn lấy dữ liệu phát từ IP máy chủ Render (hoặc YOUTUBE_COOKIES chưa hợp lệ/bị xoay phiên). "
             "Bạn hãy thử xuất lại cookies.txt từ tab ẩn danh vào YOUTUBE_COOKIES trên Render, "
-            "hoặc vào Render bấm Clear build cache & deploy để cập nhật yt-dlp mới nhất."
+            "hoặc vào Render bấm Clear build cache & deploy." + detail
         )
     return f"Không tách được âm thanh: {msg}"
 
@@ -504,13 +606,14 @@ def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklis
     if not is_facebook:
         if cookie_path:
             attempts.append((cookie_path, ["mweb", "tv"], "best[protocol^=http]/best", ["webpage"]))
-            attempts.append((None, ["android_vr", "visionos", "tv_simply"], "bestaudio[protocol^=http]/bestaudio/best[protocol^=http]/best", None))
+            attempts.append((None, ["android", "mweb"], "best[protocol^=http]/best", ["webpage", "configs", "initial_data"]))
         else:
-            attempts.append((None, ["mweb", "tv_simply"], "best[protocol^=http]/best", None))
+            attempts.append((None, ["android", "mweb"], "best[protocol^=http]/best", ["webpage", "configs", "initial_data"]))
 
     info = None
     last_exc = None
     bot_exc = None
+    captured_logs = []
     retryable_tokens = (
         "requested format is not available",
         "reload",
@@ -522,11 +625,13 @@ def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklis
 
     for idx, (att_cookie, att_clients, att_format, att_skip) in enumerate(attempts):
         is_last = idx == len(attempts) - 1
+        attempt_logs = []
         ydl_opts = build_base_ydl_opts(
             cookie_path=att_cookie,
             youtube_clients=att_clients,
             player_skip=att_skip,
             silent=not is_last,
+            log_sink=attempt_logs,
         )
         ydl_opts["format"] = att_format
         ydl_opts["noplaylist"] = True
@@ -536,11 +641,20 @@ def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklis
             break
         except Exception as exc:
             last_exc = exc
-            err_lower = str(exc).lower()
-            if "not a bot" in err_lower or "sign in to confirm" in err_lower:
+            for m in attempt_logs:
+                if m not in captured_logs:
+                    captured_logs.append(m)
+            err_lower = str(exc).lower() + " " + " ".join(attempt_logs).lower()
+            if "not a bot" in err_lower or "sign in to confirm" in err_lower or "cookies are no longer valid" in err_lower:
                 bot_exc = exc
             if is_last or not any(tok in err_lower for tok in retryable_tokens):
-                raise (bot_exc or exc)
+                diag = "; ".join(captured_logs[-3:])
+                if diag:
+                    print(f"[yt-dlp] All attempts failed for {clean_url}: {diag}", file=sys.stderr)
+                chosen_exc = bot_exc or exc
+                if diag and " | " not in str(chosen_exc):
+                    raise RuntimeError(f"{chosen_exc} | {diag}") from chosen_exc
+                raise chosen_exc
 
     if not info and last_exc is not None:
         raise (bot_exc or last_exc)
@@ -836,10 +950,14 @@ class ChristmasMusicHandler(BaseHTTPRequestHandler):
 
         if path == "/api/health":
             _, js_rt = detect_js_runtimes()
+            ck_meta = get_cookie_meta()
             return self.send_json(200, {
                 "ok": True,
                 "ytDlp": yt_dlp is not None,
                 "hasCookies": bool(get_cookiefile_path()),
+                "cookieLines": ck_meta["cookieLines"],
+                "cookieAuthed": ck_meta["cookieAuthed"],
+                "cookieFormat": ck_meta["cookieFormat"],
                 "jsRuntime": js_rt,
             })
 
