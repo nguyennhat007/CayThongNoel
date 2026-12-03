@@ -323,6 +323,15 @@
             </div>
 
             <div class="flex items-center justify-between pt-1 border-t border-white/10">
+                <span class="text-slate-300" title="Phóng to từng chữ theo nhịp giọng hát">Chữ nảy theo giọng</span>
+                <button id="vocalLyricPopSwitch"
+                    class="w-10 h-5 rounded-full bg-emerald-500/80 relative transition-colors cursor-pointer"
+                    aria-pressed="true">
+                    <span class="block w-4 h-4 bg-white rounded-full shadow transform translate-x-5 transition-transform"></span>
+                </button>
+            </div>
+
+            <div class="flex items-center justify-between pt-1 border-t border-white/10">
                 <span class="text-slate-300">Tự ẩn UI (Cinema)</span>
                 <button id="autoCinemaSwitch"
                     class="w-10 h-5 rounded-full bg-emerald-500/80 relative transition-colors cursor-pointer"
@@ -762,6 +771,7 @@
             vocalPulse: 0,
             // Nhạc, Playlist & Lyrics ('both' | 'orbit' | 'side' | 'off')
             showOrbitLyrics: localStorage.getItem('ascii_christmas_orbit_lyrics_v1') !== 'false',
+            vocalLyricPop: localStorage.getItem('ascii_christmas_vocal_lyric_pop_v1') !== 'false',
             lyricsMode: 'both',
             activeDrawerTab: window.innerWidth < 640 ? null : 'lyrics',
             repeatMode: 'all',
@@ -2617,7 +2627,6 @@
         }
 
         let _orbitLyricCache = { key: '', lines: [], lineFontSize: 16, lineMetrics: [] };
-        let _lyricVoiceState = { lineKey: '', cursorT: 0, lastClockT: 0 };
 
         function hashWordSeed(lineIdx, wordIdx, text) {
             let h = ((lineIdx + 1) * 73856093) ^ ((wordIdx + 1) * 19349663);
@@ -2625,7 +2634,7 @@
                 h = ((h << 5) - h + text.charCodeAt(i)) | 0;
             }
             const u = ((h >>> 0) % 1000) / 1000;
-            return 0.80 + u * 0.48; // 0.80..1.28: kích thước ngẫu nhiên tự nhiên không nhấp nháy
+            return 0.90 + u * 0.22; // 0.90..1.12: biến thiên nhẹ tự nhiên theo âm tiết
         }
 
         function buildCharTimings(lines, currentLine, lineIdx, lineStart, lineEnd) {
@@ -2651,8 +2660,9 @@
                 const tokens = joined.match(tokenRegex) || [];
                 const spokenTokens = tokens.filter(tk => !/^\s+$/.test(tk) && !/^[♪•\-—,.!?;:"'()\[\]]+$/.test(tk));
                 const totalWeight = Math.max(1, spokenTokens.reduce((acc, tk) => acc + Math.max(1, Math.min(6, Array.from(tk).length * 0.65)), 0));
-                const activeSpan = lineSpan * 0.94;
-                let cursorT = lineStart + Math.min(0.06, lineSpan * 0.02);
+                const naturalSpan = Math.max(2.2, spokenTokens.length * 0.62 + 1.0);
+                const activeSpan = Math.min(lineSpan * 0.92, Math.max(lineSpan * 0.55, naturalSpan));
+                let cursorT = lineStart + Math.min(0.05, lineSpan * 0.02);
                 let sIdx = 0;
 
                 tokens.forEach((tk) => {
@@ -2757,29 +2767,8 @@
 
             const { lineFontSize, lineMetrics } = _orbitLyricCache;
             const vPulse = Math.max(0, Math.min(1, state.vocalPulse ?? state.vocalEnergy ?? 0.25));
-            const hasRealWords = Array.isArray(currentLine.words) && currentLine.words.length >= 2;
-            const lineKey = `${track?.id || ''}|${activeIdx}|${currentLine.time}`;
-
-            let phraseTime = effectiveTime;
-            if (!hasStarted || hasRealWords || lyricsData.length <= 1) {
-                _lyricVoiceState = { lineKey, cursorT: effectiveTime, lastClockT: effectiveTime };
-            } else {
-                const dtAudio = effectiveTime - _lyricVoiceState.lastClockT;
-                if (_lyricVoiceState.lineKey !== lineKey || dtAudio < -0.25 || dtAudio > 0.65) {
-                    _lyricVoiceState = { lineKey, cursorT: effectiveTime, lastClockT: effectiveTime };
-                } else if (dtAudio > 0) {
-                    // Bám sát thời gian thực tế, tăng tốc nhẹ khi ca sĩ nhả chữ để không bị trễ nhịp sau nhạc
-                    const rate = 0.85 + vPulse * 0.70;
-                    const spring = (effectiveTime - _lyricVoiceState.cursorT) * 2.5 * dtAudio;
-                    let nextCursor = _lyricVoiceState.cursorT + dtAudio * rate + spring;
-                    const minBound = Math.max(currentLine.time, effectiveTime - 0.10);
-                    const maxBound = Math.min(currentLine.time + span, effectiveTime + 0.18);
-                    nextCursor = Math.max(minBound, Math.min(maxBound, nextCursor));
-                    _lyricVoiceState.cursorT = nextCursor;
-                    _lyricVoiceState.lastClockT = effectiveTime;
-                }
-                phraseTime = _lyricVoiceState.cursorT + 0.08;
-            }
+            const popEnabled = Boolean(state.vocalLyricPop);
+            const phraseTime = effectiveTime + 0.03;
 
             lineMetrics.forEach((metric, lineIdx) => {
                 const { chars, charAngles, totalAngle, timings } = metric;
@@ -2828,18 +2817,21 @@
                     let vocalScale = 1.0;
                     let activeWeight = 0;
                     const tm = timings[i];
-                    if (hasStarted && tm && tm.isSpoken) {
+                    if (popEnabled && hasStarted && tm && tm.isSpoken) {
                         const mid = (tm.wStart + tm.wEnd) * 0.5;
-                        const halfW = Math.max(0.14, (tm.wEnd - tm.wStart) * 0.58);
+                        const halfW = Math.max(0.16, (tm.wEnd - tm.wStart) * 0.60);
                         const distT = Math.abs(phraseTime - mid) / halfW;
-                        activeWeight = Math.exp(-distT * distT * 2.8);
-                        const rawScale = (0.80 + activeWeight * (0.18 + vPulse * 0.58)) * (1 + activeWeight * (tm.seed - 1) * 0.68);
-                        vocalScale = Math.max(0.76, Math.min(1.62, rawScale));
-                        sy -= activeWeight * (2.0 + vPulse * 8.0);
+                        activeWeight = Math.exp(-distT * distT * 2.2);
+                        const amp = 0.16 + vPulse * 0.30;
+                        const rawScale = (0.90 + activeWeight * amp) * (1 + activeWeight * (tm.seed - 1) * 0.45);
+                        vocalScale = Math.max(0.88, Math.min(1.38, rawScale));
+                        sy -= activeWeight * (1.2 + vPulse * 4.5);
                     }
 
                     const charSize = Math.round(lineFontSize * depthRatio * vocalScale);
-                    const charAlpha = hasStarted ? Math.min(1, frontAlpha * (0.76 + activeWeight * (0.24 + vPulse * 0.12))) : frontAlpha;
+                    const charAlpha = (popEnabled && hasStarted)
+                        ? Math.min(1, frontAlpha * (0.80 + activeWeight * (0.20 + vPulse * 0.10)))
+                        : frontAlpha;
 
                     placements.push({ ch: chars[i], sx, sy, foreshorten, charSize, frontAlpha: charAlpha, activeWeight });
                 }
@@ -2930,6 +2922,7 @@
         const tabChillBtn = document.getElementById('tabChillBtn');
         const toggleOrbitLyricsBtn = document.getElementById('toggleOrbitLyricsBtn');
         const orbitLyricsSwitch = document.getElementById('orbitLyricsSwitch');
+        const vocalLyricPopSwitch = document.getElementById('vocalLyricPopSwitch');
         const autoCinemaSwitch = document.getElementById('autoCinemaSwitch');
         const cinemaModeBtn = document.getElementById('cinemaModeBtn');
         const closeUpBtn = document.getElementById('closeUpBtn');
@@ -3835,16 +3828,16 @@
                 if (targetBass < 0.002 && coreNorm < 0.002) {
                     targetBass = 0.28 + 0.16 * Math.sin(state.time * 1.4);
                     targetVocal = 0.24 + 0.14 * Math.cos(state.time * 1.1);
-                    targetVocalPulse = 0.28 + 0.20 * Math.sin(state.time * 2.4);
+                    targetVocalPulse = 0.32 + 0.12 * Math.sin(state.time * 1.8);
                 }
             } else if (!playerIsPaused()) {
                 targetBass = 0.28 + 0.18 * Math.sin(state.time * 1.5);
                 targetVocal = 0.24 + 0.15 * Math.cos(state.time * 1.15);
-                targetVocalPulse = 0.28 + 0.22 * Math.sin(state.time * 2.5);
+                targetVocalPulse = 0.32 + 0.12 * Math.sin(state.time * 1.85);
             }
 
             const smooth = Math.min(1, dt * 4.5);
-            const pulseSpeed = targetVocalPulse > state.vocalPulse ? dt * 26 : dt * 8.0;
+            const pulseSpeed = targetVocalPulse > state.vocalPulse ? dt * 16 : dt * 6.5;
             state.bassEnergy += (targetBass - state.bassEnergy) * smooth;
             state.vocalEnergy += (targetVocal - state.vocalEnergy) * smooth;
             state.vocalPulse += (targetVocalPulse - state.vocalPulse) * Math.min(1, pulseSpeed);
@@ -4539,6 +4532,25 @@
             }
         }
 
+        function syncVocalLyricPopControls() {
+            const on = Boolean(state.vocalLyricPop);
+            localStorage.setItem('ascii_christmas_vocal_lyric_pop_v1', String(on));
+            if (!vocalLyricPopSwitch) return;
+            vocalLyricPopSwitch.setAttribute('aria-pressed', String(on));
+            const knob = vocalLyricPopSwitch.querySelector('span');
+            if (on) {
+                vocalLyricPopSwitch.classList.remove('bg-white/20');
+                vocalLyricPopSwitch.classList.add('bg-emerald-500/80');
+                knob.classList.remove('translate-x-0.5');
+                knob.classList.add('translate-x-5');
+            } else {
+                vocalLyricPopSwitch.classList.remove('bg-emerald-500/80');
+                vocalLyricPopSwitch.classList.add('bg-white/20');
+                knob.classList.remove('translate-x-5');
+                knob.classList.add('translate-x-0.5');
+            }
+        }
+
         function setOrbitLyricsEnabled(enabled) {
             state.showOrbitLyrics = Boolean(enabled);
             const sideOpen = state.activeDrawerTab === 'lyrics';
@@ -5066,6 +5078,13 @@
         orbitLyricsSwitch.addEventListener('click', () => {
             setOrbitLyricsEnabled(!state.showOrbitLyrics);
         });
+
+        if (vocalLyricPopSwitch) {
+            vocalLyricPopSwitch.addEventListener('click', () => {
+                state.vocalLyricPop = !state.vocalLyricPop;
+                syncVocalLyricPopControls();
+            });
+        }
 
         collapseSideLyricsBtn.addEventListener('click', () => {
             state.activeDrawerTab = null;
@@ -5993,6 +6012,7 @@
                 syncThemeAndLedButtonsUI();
                 syncShuffleUI();
                 syncLiteModeSwitchUI();
+                syncVocalLyricPopControls();
                 initThreeScene();
                 initSnow();
                 setOrbitLyricsEnabled(state.showOrbitLyrics);
