@@ -754,6 +754,7 @@
             audioEnergy: 0,
             bassEnergy: 0,
             vocalEnergy: 0,
+            vocalPulse: 0,
             // Nhạc, Playlist & Lyrics ('both' | 'orbit' | 'side' | 'off')
             showOrbitLyrics: localStorage.getItem('ascii_christmas_orbit_lyrics_v1') !== 'false',
             lyricsMode: 'both',
@@ -2612,6 +2613,79 @@
 
         let _orbitLyricCache = { key: '', lines: [], lineFontSize: 16, lineMetrics: [] };
 
+        function hashWordSeed(lineIdx, wordIdx, text) {
+            let h = ((lineIdx + 1) * 73856093) ^ ((wordIdx + 1) * 19349663);
+            for (let i = 0; i < text.length; i++) {
+                h = ((h << 5) - h + text.charCodeAt(i)) | 0;
+            }
+            const u = ((h >>> 0) % 1000) / 1000;
+            return 0.80 + u * 0.48; // 0.80..1.28: kích thước ngẫu nhiên tự nhiên không nhấp nháy
+        }
+
+        function buildCharTimings(lines, currentLine, lineIdx, lineStart, lineEnd) {
+            const lineSpan = Math.max(0.8, lineEnd - lineStart);
+            const rawWords = Array.isArray(currentLine?.words) && currentLine.words.length >= 2 ? currentLine.words : null;
+
+            // Tạo bảng thời gian từng ký tự theo từ thật (json3 / Enhanced LRC) hoặc chia nhịp từ cho LRC thường
+            let flatChars = [];
+            if (rawWords) {
+                rawWords.forEach((w, wIdx) => {
+                    const wStart = Number(w.time ?? lineStart);
+                    const nextW = rawWords[wIdx + 1];
+                    const wEnd = Math.max(wStart + 0.14, nextW ? Number(nextW.time ?? lineEnd) : lineEnd);
+                    const wChars = Array.from(String(w.text || ''));
+                    const seed = hashWordSeed(lineIdx, wIdx, String(w.text || ''));
+                    wChars.forEach((ch) => {
+                        flatChars.push({ ch, wStart, wEnd, seed, isSpoken: !/^\s$/.test(ch) });
+                    });
+                });
+            } else {
+                const joined = lines.join(' ');
+                const tokenRegex = /([\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]|[^\s\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+|\s+)/g;
+                const tokens = joined.match(tokenRegex) || [];
+                const spokenTokens = tokens.filter(tk => !/^\s+$/.test(tk) && !/^[♪•\-—,.!?;:"'()\[\]]+$/.test(tk));
+                const totalWeight = Math.max(1, spokenTokens.reduce((acc, tk) => acc + Math.max(1, Math.min(6, Array.from(tk).length * 0.65)), 0));
+                const activeSpan = lineSpan * 0.90;
+                let cursorT = lineStart;
+                let sIdx = 0;
+
+                tokens.forEach((tk) => {
+                    const isSpace = /^\s+$/.test(tk);
+                    const isPunct = /^[♪•\-—,.!?;:"'()\[\]]+$/.test(tk);
+                    let wStart = cursorT;
+                    let wEnd = cursorT + 0.18;
+                    let seed = 1.0;
+                    if (!isSpace && !isPunct) {
+                        const weight = Math.max(1, Math.min(6, Array.from(tk).length * 0.65));
+                        const dur = (weight / totalWeight) * activeSpan;
+                        wStart = cursorT;
+                        wEnd = wStart + Math.max(0.16, dur);
+                        cursorT = wStart + dur;
+                        seed = hashWordSeed(lineIdx, sIdx, tk);
+                        sIdx += 1;
+                    }
+                    Array.from(tk).forEach((ch) => {
+                        flatChars.push({ ch, wStart, wEnd, seed, isSpoken: !isSpace && !isPunct });
+                    });
+                });
+            }
+
+            let cursor = 0;
+            return lines.map((lineText) => {
+                const chars = Array.from(lineText);
+                return chars.map((ch) => {
+                    while (cursor < flatChars.length && flatChars[cursor].ch === ' ' && ch !== ' ') {
+                        cursor++;
+                    }
+                    if (cursor < flatChars.length && flatChars[cursor].ch === ch) {
+                        return flatChars[cursor++];
+                    }
+                    const fallback = flatChars[Math.min(cursor, Math.max(0, flatChars.length - 1))];
+                    return fallback || { ch, wStart: lineStart, wEnd: lineEnd, seed: 1.0, isSpoken: !/^\s$/.test(ch) };
+                });
+            });
+        }
+
         function drawOrbitingLyrics() {
             if (!state.showOrbitLyrics) return;
             if (!lyricsData.length) return;
@@ -2643,7 +2717,8 @@
             const refFontSize = Math.max(13, Math.min(22, Math.round(Math.min(state.height * 0.036, state.width * 0.021))));
             const maxArcAngle = 1.72; // ~98° trước mặt cây
             const maxDepthRatio = 1.15;
-            const cacheKey = `${text}|${state.width}|${state.height}|${Math.round(pxPerRad)}|${refFontSize}`;
+            const wordKey = Array.isArray(currentLine.words) ? currentLine.words.length : 0;
+            const cacheKey = `${activeIdx}|${text}|${wordKey}|${currentLine.time}|${nextTime}|${state.width}|${state.height}|${Math.round(pxPerRad)}|${refFontSize}`;
 
             if (_orbitLyricCache.key !== cacheKey) {
                 const maxLinePx = maxArcAngle * pxPerRad * 0.88;
@@ -2651,20 +2726,21 @@
                 // Nếu tách 2 dòng, giảm nhẹ cỡ chữ (0.88x) để cả câu rộng thoáng trên vòng cung
                 const lineFontSize = lines.length > 1 ? Math.max(12, Math.round(refFontSize * 0.88)) : refFontSize;
                 const measureSize = Math.round(lineFontSize * maxDepthRatio);
+                const lineTimings = buildCharTimings(lines, currentLine, activeIdx, currentLine.time, currentLine.time + span);
 
                 displayCtx.save();
                 displayCtx.font = `700 ${measureSize}px ${fontFamily}`;
-                const lineMetrics = lines.map((lineText) => {
+                const lineMetrics = lines.map((lineText, lIdx) => {
                     const chars = Array.from(lineText);
                     const charAngles = new Array(chars.length);
                     let totalAngle = 0;
                     for (let i = 0; i < chars.length; i++) {
-                        const wPx = displayCtx.measureText(chars[i]).width + 4.5;
+                        const wPx = displayCtx.measureText(chars[i]).width + 6.0;
                         const dA = wPx / pxPerRad;
                         charAngles[i] = dA;
                         totalAngle += dA;
                     }
-                    return { chars, charAngles, totalAngle };
+                    return { chars, charAngles, totalAngle, timings: lineTimings[lIdx] || [] };
                 });
                 displayCtx.restore();
 
@@ -2672,9 +2748,10 @@
             }
 
             const { lineFontSize, lineMetrics } = _orbitLyricCache;
+            const vPulse = Math.max(0, Math.min(1, state.vocalPulse ?? state.vocalEnergy ?? 0.25));
 
             lineMetrics.forEach((metric, lineIdx) => {
-                const { chars, charAngles, totalAngle } = metric;
+                const { chars, charAngles, totalAngle, timings } = metric;
                 if (!chars.length) return;
 
                 let cursorAngle;
@@ -2710,15 +2787,30 @@
                     if (_lyricVec.z < -1 || _lyricVec.z > 1) continue;
 
                     const sx = (_lyricVec.x * 0.5 + 0.5) * state.width;
-                    const sy = (-_lyricVec.y * 0.5 + 0.5) * state.height;
+                    let sy = (-_lyricVec.y * 0.5 + 0.5) * state.height;
                     if (sx < -40 || sx > state.width + 40) continue;
 
                     const depthRatio = Math.max(0.75, Math.min(maxDepthRatio, frontDist / Math.max(2.5, distToCam)));
                     const frontAlpha = Math.pow(Math.min(1, (cosA - 0.24) / 0.54), 0.75);
                     const foreshorten = Math.max(0.38, cosA);
-                    const charSize = Math.round(lineFontSize * depthRatio);
 
-                    placements.push({ ch: chars[i], sx, sy, foreshorten, charSize, frontAlpha });
+                    let vocalScale = 1.0;
+                    let activeWeight = 0;
+                    const tm = timings[i];
+                    if (hasStarted && tm && tm.isSpoken) {
+                        const mid = (tm.wStart + tm.wEnd) * 0.5;
+                        const halfW = Math.max(0.16, (tm.wEnd - tm.wStart) * 0.68);
+                        const distT = Math.abs(effectiveTime - mid) / halfW;
+                        activeWeight = Math.exp(-distT * distT * 1.45);
+                        const rawScale = (0.85 + activeWeight * (0.20 + vPulse * 0.42)) * (1 + activeWeight * (tm.seed - 1) * 0.72);
+                        vocalScale = Math.max(0.78, Math.min(1.52, rawScale));
+                        sy -= activeWeight * (2.5 + vPulse * 5.5);
+                    }
+
+                    const charSize = Math.round(lineFontSize * depthRatio * vocalScale);
+                    const charAlpha = hasStarted ? Math.min(1, frontAlpha * (0.80 + activeWeight * 0.28)) : frontAlpha;
+
+                    placements.push({ ch: chars[i], sx, sy, foreshorten, charSize, frontAlpha: charAlpha, activeWeight });
                 }
 
                 if (!placements.length) return;
@@ -2740,7 +2832,7 @@
                     displayCtx.restore();
                 }
 
-                // PASS 2: Vẽ mặt chữ sáng rõ (tắt shadowBlur từng ký tự để không lag trên Safari / Firefox)
+                // PASS 2: Vẽ mặt chữ sáng rõ + lớp sáng nổi nhẹ trên chữ ca sĩ đang hát
                 for (let i = 0; i < placements.length; i++) {
                     const p = placements[i];
                     displayCtx.save();
@@ -2752,6 +2844,11 @@
                     displayCtx.globalAlpha = p.frontAlpha * 0.98;
                     displayCtx.fillStyle = palette.lyricColor;
                     displayCtx.fillText(p.ch, 0, 0);
+                    if (p.activeWeight > 0.35) {
+                        displayCtx.globalAlpha = p.frontAlpha * (p.activeWeight - 0.35) * (0.38 + vPulse * 0.42);
+                        displayCtx.fillStyle = '#ffffff';
+                        displayCtx.fillText(p.ch, 0, 0);
+                    }
                     displayCtx.restore();
                 }
             });
@@ -3643,29 +3740,39 @@
         function updateAudioReactive(dt) {
             let targetBass = 0;
             let targetVocal = 0;
+            let targetVocalPulse = 0;
 
             if (activePlayMode === 'audio' && !bgAudio.paused && analyserReady && analyserNode && analyserData) {
                 analyserNode.getByteFrequencyData(analyserData);
                 let bassSum = 0;
                 for (let i = 0; i < 8; i++) bassSum += analyserData[i];
-                let vocalSum = 0;
-                for (let i = 8; i < 40; i++) vocalSum += analyserData[i];
+                let vocalCore = 0;
+                for (let i = 2; i < 16; i++) vocalCore += analyserData[i];
+                let vocalAir = 0;
+                for (let i = 16; i < 36; i++) vocalAir += analyserData[i];
                 targetBass = (bassSum / (8 * 255));
-                targetVocal = (vocalSum / (32 * 255));
+                const coreNorm = vocalCore / (14 * 255);
+                const airNorm = vocalAir / (20 * 255);
+                targetVocal = coreNorm * 0.72 + airNorm * 0.28;
+                targetVocalPulse = Math.min(1, coreNorm * 1.45);
 
                 // Nếu nguồn bị CORS chặn trả về toàn 0, fallback về nhịp thở dịu
                 if (targetBass < 0.002 && targetVocal < 0.002) {
                     targetBass = 0.28 + 0.16 * Math.sin(state.time * 1.4);
                     targetVocal = 0.24 + 0.14 * Math.cos(state.time * 1.1);
+                    targetVocalPulse = 0.28 + 0.20 * Math.sin(state.time * 2.4);
                 }
             } else if (!playerIsPaused()) {
                 targetBass = 0.28 + 0.18 * Math.sin(state.time * 1.5);
                 targetVocal = 0.24 + 0.15 * Math.cos(state.time * 1.15);
+                targetVocalPulse = 0.28 + 0.22 * Math.sin(state.time * 2.5);
             }
 
             const smooth = Math.min(1, dt * 4.5);
+            const pulseSpeed = targetVocalPulse > state.vocalPulse ? dt * 14 : dt * 5.5;
             state.bassEnergy += (targetBass - state.bassEnergy) * smooth;
             state.vocalEnergy += (targetVocal - state.vocalEnergy) * smooth;
+            state.vocalPulse += (targetVocalPulse - state.vocalPulse) * Math.min(1, pulseSpeed);
             state.audioEnergy = state.bassEnergy * 0.62 + state.vocalEnergy * 0.38;
         }
 
@@ -4392,16 +4499,34 @@
             const parsed = [];
             const lines = lrcText.split(/\r?\n/);
             const timeRegex = /\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]/g;
+            const wordRegex = /<(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?>/g;
             for (const line of lines) {
-                const text = line.replace(timeRegex, '').trim();
+                const noLineTs = line.replace(timeRegex, '').trim();
+                const text = noLineTs.replace(wordRegex, '').trim();
                 if (!text) continue;
+
+                const words = [];
+                const wordMatches = [...noLineTs.matchAll(wordRegex)];
+                if (wordMatches.length >= 2) {
+                    for (let i = 0; i < wordMatches.length; i++) {
+                        const wm = wordMatches[i];
+                        const wTime = parseInt(wm[1], 10) * 60 + parseInt(wm[2], 10) + (wm[3] ? parseInt(wm[3].padEnd(3, '0'), 10) / 1000 : 0);
+                        const startPos = wm.index + wm[0].length;
+                        const endPos = (i + 1 < wordMatches.length) ? wordMatches[i + 1].index : noLineTs.length;
+                        const segText = noLineTs.slice(startPos, endPos);
+                        if (segText) words.push({ time: wTime, text: segText });
+                    }
+                }
+
                 let match;
                 timeRegex.lastIndex = 0;
                 while ((match = timeRegex.exec(line)) !== null) {
                     const min = parseInt(match[1], 10);
                     const sec = parseInt(match[2], 10);
                     const ms = match[3] ? parseInt(match[3].padEnd(3, '0'), 10) : 0;
-                    parsed.push({ time: min * 60 + sec + ms / 1000, text });
+                    const item = { time: min * 60 + sec + ms / 1000, text };
+                    if (words.length >= 2) item.words = words;
+                    parsed.push(item);
                 }
             }
             parsed.sort((a, b) => a.time - b.time);

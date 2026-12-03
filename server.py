@@ -64,21 +64,40 @@ def http_get_text(url: str, timeout: float = 5.0) -> str:
 
 
 def parse_lrc_text(lrc_text: str):
-    """Chuyển đổi chuỗi LRC sang danh sách {time, text}."""
+    """Chuyển đổi chuỗi LRC (hỗ trợ cả Enhanced LRC <mm:ss.xx> từng chữ) sang danh sách {time, text, words?}."""
     if not lrc_text:
         return []
     parsed = []
     time_re = re.compile(r"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]")
+    word_re = re.compile(r"<(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?>")
     for line in lrc_text.splitlines():
-        clean = time_re.sub("", line).strip()
+        raw_no_line_ts = time_re.sub("", line).strip()
+        clean = word_re.sub("", raw_no_line_ts).strip()
         if not clean:
             continue
+
+        words = []
+        word_matches = list(word_re.finditer(raw_no_line_ts))
+        if len(word_matches) >= 2:
+            for idx, wm in enumerate(word_matches):
+                w_min = int(wm.group(1))
+                w_sec = int(wm.group(2))
+                w_ms = int((wm.group(3) or "0").ljust(3, "0"))
+                w_time = round(w_min * 60 + w_sec + w_ms / 1000.0, 3)
+                end_pos = word_matches[idx + 1].start() if idx + 1 < len(word_matches) else len(raw_no_line_ts)
+                seg_txt = raw_no_line_ts[wm.end():end_pos]
+                if seg_txt:
+                    words.append({"time": w_time, "text": seg_txt})
+
         for m in time_re.finditer(line):
             minutes = int(m.group(1))
             seconds = int(m.group(2))
             ms_raw = m.group(3) or "0"
             ms = int(ms_raw.ljust(3, "0"))
-            parsed.append({"time": round(minutes * 60 + seconds + ms / 1000.0, 3), "text": clean})
+            entry = {"time": round(minutes * 60 + seconds + ms / 1000.0, 3), "text": clean}
+            if len(words) >= 2:
+                entry["words"] = words
+            parsed.append(entry)
     parsed.sort(key=lambda x: x["time"])
     return parsed
 
@@ -129,7 +148,7 @@ def parse_vtt_text(vtt_text: str):
 
 
 def parse_json3_subtitles(json3_text: str):
-    """Chuyển đổi phụ đề json3 của YouTube sang danh sách {time, text}."""
+    """Chuyển đổi phụ đề json3 của YouTube sang danh sách {time, text, words?}."""
     try:
         data = json.loads(json3_text)
     except Exception:
@@ -143,14 +162,28 @@ def parse_json3_subtitles(json3_text: str):
         start_ms = ev.get("tStartMs")
         if start_ms is None:
             continue
-        text = "".join(s.get("utf8", "") for s in segs)
-        text = re.sub(r"\s+", " ", text).strip()
+        words = []
+        raw_parts = []
+        for s in segs:
+            u = str(s.get("utf8") or "")
+            if not u:
+                continue
+            raw_parts.append(u)
+            off_ms = s.get("tOffsetMs") or 0
+            words.append({
+                "time": round((start_ms + off_ms) / 1000.0, 3),
+                "text": u.replace("\n", " "),
+            })
+        text = re.sub(r"\s+", " ", "".join(raw_parts)).strip()
         if not text or text in ("[Music]", "[Âm nhạc]", "♪"):
             continue
         t_sec = round(start_ms / 1000.0, 3)
         if items and items[-1]["text"] == text:
             continue
-        items.append({"time": t_sec, "text": text})
+        entry = {"time": t_sec, "text": text}
+        if len(words) >= 2 and any(w["time"] > t_sec for w in words):
+            entry["words"] = words
+        items.append(entry)
     return items
 
 
