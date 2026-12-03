@@ -432,7 +432,7 @@
             <div class="space-y-1.5">
                 <div class="flex items-center gap-1.5">
                     <input id="ytUrlInput" type="text"
-                        placeholder="Dán link YouTube / Facebook (bài, playlist, mix)..."
+                        placeholder="Dán link YouTube/FB hoặc nhập tên bài hát..."
                         class="flex-1 min-w-0 bg-black/45 border border-white/15 focus:border-emerald-400/60 rounded-xl px-2.5 py-1.5 text-[11px] text-white placeholder-slate-400 outline-none select-text"
                         style="user-select: text; -webkit-user-select: text;">
                     <button id="addYtBtn"
@@ -458,6 +458,7 @@
                         style="user-select: text; -webkit-user-select: text;"></textarea>
                 </div>
                 <p id="ytStatus" class="hidden text-[10px] leading-snug"></p>
+                <div id="ytSearchResults" class="hidden lyrics-scroll max-h-36 overflow-y-auto space-y-1 pt-0.5"></div>
             </div>
 
             <!-- Danh sách bài hát trong Playlist -->
@@ -2803,6 +2804,7 @@
         const manualTracklistInput = document.getElementById('manualTracklistInput');
         const addYtBtn = document.getElementById('addYtBtn');
         const ytStatusEl = document.getElementById('ytStatus');
+        const ytSearchResultsEl = document.getElementById('ytSearchResults');
         const playlistItemsEl = document.getElementById('playlistItems');
         const shuffleBtn = document.getElementById('shuffleBtn');
 
@@ -3679,6 +3681,7 @@
             if (idx < 0 || idx >= playlist.length) return;
             currentTrackIndex = idx;
             chapterAdvanceLocked = false;
+            plannedShuffleNextIdx = null;
             const track = playlist[idx];
             retryAttemptState = { trackId: track.id, refreshed: Boolean(forceRefresh), proxied: false };
 
@@ -3883,6 +3886,77 @@
         }
 
         let shuffleHistory = [];
+        let plannedShuffleNextIdx = null;
+        let prefetchInFlightId = null;
+
+        function getNextTrackIndexCandidate() {
+            if (playlist.length <= 1 || state.repeatMode === 'one') return -1;
+            if (state.shuffleEnabled) {
+                if (
+                    plannedShuffleNextIdx === null ||
+                    plannedShuffleNextIdx < 0 ||
+                    plannedShuffleNextIdx >= playlist.length ||
+                    plannedShuffleNextIdx === currentTrackIndex
+                ) {
+                    let cand;
+                    do {
+                        cand = Math.floor(Math.random() * playlist.length);
+                    } while (cand === currentTrackIndex);
+                    plannedShuffleNextIdx = cand;
+                }
+                return plannedShuffleNextIdx;
+            }
+            return (currentTrackIndex + 1) % playlist.length;
+        }
+
+        function maybePrefetchNextTrack(relSec, durSec) {
+            if (!location.protocol.startsWith('http') || playerIsPaused()) return;
+            if (!durSec || durSec < 25) return;
+            const remaining = durSec - relSec;
+            if (remaining > 20 || remaining <= 1) return;
+
+            const nextIdx = getNextTrackIndexCandidate();
+            const nextTrack = nextIdx >= 0 ? playlist[nextIdx] : null;
+            if (!nextTrack || !isExternalStreamTrack(nextTrack) || !nextTrack.sourceUrl) return;
+            const needsExtract = !nextTrack.audioUrl || isYouTubeUrlExpired(nextTrack.audioUrl);
+            if (!needsExtract || nextTrack._prefetchedOk || prefetchInFlightId === nextTrack.id) return;
+
+            prefetchInFlightId = nextTrack.id;
+            extractFromYouTubeApi(nextTrack.sourceUrl, 'single', '')
+                .then((fresh) => {
+                    const freshUrl = fresh.audioUrl || (fresh.items && fresh.items[0] ? fresh.items[0].audioUrl : '');
+                    const freshIsEmbed = Boolean(fresh.embedFallback || fresh.type === 'yt-embed');
+                    if (freshIsEmbed) {
+                        playlist.forEach((t) => {
+                            if (t.sourceUrl === nextTrack.sourceUrl) {
+                                t.type = 'yt-embed';
+                                t.audioUrl = '';
+                                t.ext = fresh.ext || 'yt';
+                                t.mimeType = fresh.mimeType || 'youtube/embed';
+                                t.embedFallback = true;
+                                t.fallbackReason = fresh.fallbackReason || '';
+                                t._prefetchedOk = true;
+                            }
+                        });
+                        savePlaylist();
+                    } else if (freshUrl) {
+                        playlist.forEach((t) => {
+                            if (t.sourceUrl === nextTrack.sourceUrl) {
+                                t.audioUrl = freshUrl;
+                                t.ext = fresh.ext || t.ext;
+                                t.mimeType = fresh.mimeType || t.mimeType;
+                                if (!t.lyrics?.length && fresh.lyrics?.length) t.lyrics = fresh.lyrics;
+                                t._prefetchedOk = true;
+                            }
+                        });
+                        savePlaylist();
+                    }
+                })
+                .catch(() => {})
+                .finally(() => {
+                    if (prefetchInFlightId === nextTrack.id) prefetchInFlightId = null;
+                });
+        }
 
         function playNextTrack(fromAutoEnd) {
             if (!playlist.length) return;
@@ -3896,12 +3970,22 @@
             if (state.shuffleEnabled && playlist.length > 1) {
                 shuffleHistory.push(currentTrackIndex);
                 if (shuffleHistory.length > 30) shuffleHistory.shift();
-                do {
-                    nextIdx = Math.floor(Math.random() * playlist.length);
-                } while (nextIdx === currentTrackIndex);
+                if (
+                    plannedShuffleNextIdx !== null &&
+                    plannedShuffleNextIdx >= 0 &&
+                    plannedShuffleNextIdx < playlist.length &&
+                    plannedShuffleNextIdx !== currentTrackIndex
+                ) {
+                    nextIdx = plannedShuffleNextIdx;
+                } else {
+                    do {
+                        nextIdx = Math.floor(Math.random() * playlist.length);
+                    } while (nextIdx === currentTrackIndex);
+                }
             } else {
                 nextIdx = (currentTrackIndex + 1) % playlist.length;
             }
+            plannedShuffleNextIdx = null;
             selectTrack(nextIdx, true);
         }
 
@@ -3922,14 +4006,131 @@
             } else {
                 prevIdx = (currentTrackIndex - 1 + playlist.length) % playlist.length;
             }
+            plannedShuffleNextIdx = null;
             selectTrack(prevIdx, true);
         }
 
-        async function handleAddYouTube() {
-            const rawUrl = ytUrlInput.value.trim();
-            if (!rawUrl) {
-                setYtStatus('Vui lòng dán link YouTube hoặc Facebook trước.', true);
+        function isMediaUrlInput(text) {
+            return /^https?:\/\//i.test(text) || /^(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be|facebook\.com|fb\.watch)\//i.test(text);
+        }
+
+        function updateAddYtButtonLabel() {
+            if (!ytUrlInput || !addYtBtn || addYtBtn.disabled) return;
+            const v = ytUrlInput.value.trim();
+            addYtBtn.textContent = (!v || isMediaUrlInput(v)) ? '+ Thêm' : '🔍 Tìm';
+        }
+
+        async function searchYouTubeSongsApi(query) {
+            if (!location.protocol.startsWith('http')) {
+                throw new Error('Hãy chạy Chay_Web_Noel.bat (hoặc python server.py) để tìm bài hát.');
+            }
+            const resp = await fetch(`/api/search?q=${encodeURIComponent(query)}&limit=5`);
+            const rawText = await resp.text();
+            let data = null;
+            try { data = rawText ? JSON.parse(rawText) : null; } catch { data = null; }
+            if (!data) {
+                throw new Error(`Máy chủ đang bận hoặc khởi động lại (HTTP ${resp.status}).`);
+            }
+            if (!resp.ok || data.error) {
+                throw new Error(data.error || 'Không tìm được bài hát trên YouTube.');
+            }
+            return data.results || [];
+        }
+
+        function renderYtSearchResults(results) {
+            if (!ytSearchResultsEl) return;
+            ytSearchResultsEl.innerHTML = '';
+            if (!results || !results.length) {
+                ytSearchResultsEl.classList.add('hidden');
                 return;
+            }
+
+            const header = document.createElement('div');
+            header.className = 'flex items-center justify-between text-[10px] text-slate-400 px-1 pb-0.5';
+            const tip = document.createElement('span');
+            tip.textContent = `Tìm thấy ${results.length} kết quả — chạm để phát:`;
+            const closeBtn = document.createElement('button');
+            closeBtn.type = 'button';
+            closeBtn.className = 'text-slate-400 hover:text-white cursor-pointer';
+            closeBtn.textContent = 'Đóng';
+            closeBtn.addEventListener('click', () => {
+                ytSearchResultsEl.classList.add('hidden');
+                ytSearchResultsEl.innerHTML = '';
+            });
+            header.append(tip, closeBtn);
+            ytSearchResultsEl.appendChild(header);
+
+            results.forEach((item) => {
+                const row = document.createElement('button');
+                row.type = 'button';
+                row.className = 'w-full flex items-center gap-2 p-1.5 rounded-xl bg-white/5 hover:bg-emerald-500/20 border border-transparent hover:border-emerald-400/40 text-left cursor-pointer transition-all';
+
+                const thumb = document.createElement('img');
+                thumb.src = item.thumbnail || '';
+                thumb.alt = '';
+                thumb.className = 'w-9 h-9 rounded-lg object-cover shrink-0 bg-slate-800';
+                thumb.onerror = () => { thumb.style.display = 'none'; };
+
+                const info = document.createElement('div');
+                info.className = 'min-w-0 flex-1';
+                const tEl = document.createElement('p');
+                tEl.className = 'text-[11px] font-medium text-white truncate';
+                tEl.textContent = item.title || 'Không rõ tên';
+                const sEl = document.createElement('p');
+                sEl.className = 'text-[10px] text-slate-400 truncate';
+                sEl.textContent = (item.artist || 'YouTube') + (item.duration ? ' • ' + formatTime(item.duration) : '');
+                info.append(tEl, sEl);
+
+                const playTag = document.createElement('span');
+                playTag.className = 'text-[10px] px-1.5 py-0.5 rounded-lg bg-emerald-500/25 text-emerald-200 border border-emerald-400/30 shrink-0';
+                playTag.textContent = '▶ Phát';
+
+                row.append(thumb, info, playTag);
+                row.addEventListener('click', () => {
+                    ytSearchResultsEl.classList.add('hidden');
+                    ytSearchResultsEl.innerHTML = '';
+                    handleAddYouTube(item.url);
+                });
+                ytSearchResultsEl.appendChild(row);
+            });
+
+            ytSearchResultsEl.classList.remove('hidden');
+        }
+
+        async function handleAddYouTube(overrideUrl = null) {
+            const explicitUrl = typeof overrideUrl === 'string' ? overrideUrl.trim() : '';
+            const rawInput = explicitUrl || ytUrlInput.value.trim();
+            if (!rawInput) {
+                setYtStatus('Vui lòng dán link YouTube/FB hoặc nhập tên bài hát trước.', true);
+                return;
+            }
+
+            if (!explicitUrl && !isMediaUrlInput(rawInput)) {
+                addYtBtn.disabled = true;
+                addYtBtn.textContent = 'Đang tìm...';
+                setYtStatus(`Đang tìm "${rawInput}" trên YouTube...`, false);
+                try {
+                    const results = await searchYouTubeSongsApi(rawInput);
+                    if (!results.length) {
+                        setYtStatus('Không tìm thấy bài hát phù hợp. Hãy thử từ khóa khác.', true);
+                        renderYtSearchResults([]);
+                    } else {
+                        setYtStatus('', false);
+                        renderYtSearchResults(results);
+                    }
+                } catch (err) {
+                    setYtStatus(err.message || 'Lỗi khi tìm kiếm bài hát.', true);
+                } finally {
+                    addYtBtn.disabled = false;
+                    updateAddYtButtonLabel();
+                }
+                return;
+            }
+
+            const rawUrl = /^https?:\/\//i.test(rawInput) ? rawInput : `https://${rawInput}`;
+            if (ytSearchResultsEl) {
+                ytSearchResultsEl.classList.add('hidden');
+                ytSearchResultsEl.innerHTML = '';
             }
 
             const manualTracklist = manualTracklistInput ? manualTracklistInput.value.trim() : '';
@@ -4016,7 +4217,7 @@
                 setYtStatus(err.message || 'Lỗi khi tách link YouTube.', true);
             } finally {
                 addYtBtn.disabled = false;
-                addYtBtn.textContent = '+ Thêm';
+                updateAddYtButtonLabel();
             }
         }
 
@@ -4226,19 +4427,22 @@
         if (shuffleBtn) {
             shuffleBtn.addEventListener('click', () => {
                 state.shuffleEnabled = !state.shuffleEnabled;
+                plannedShuffleNextIdx = null;
                 localStorage.setItem('ascii_christmas_shuffle_v1', String(state.shuffleEnabled));
                 syncShuffleUI();
             });
             syncShuffleUI();
         }
 
-        if (ytUrlInput && ytImportPlaylistChk) {
+        if (ytUrlInput) {
             ytUrlInput.addEventListener('input', () => {
                 const v = ytUrlInput.value.trim();
-                if (/youtube\.com\/playlist\?/i.test(v)) {
+                if (ytImportPlaylistChk && /youtube\.com\/playlist\?/i.test(v)) {
                     ytImportPlaylistChk.checked = true;
                 }
+                updateAddYtButtonLabel();
             });
+            updateAddYtButtonLabel();
         }
 
         repeatModeBtn.addEventListener('click', () => {
@@ -4331,6 +4535,7 @@
             currentTimeLabel.textContent = formatTime(rel);
             audioSeekBar.value = dur > 0 ? Math.min(100, (rel / dur) * 100) : 0;
             syncActiveLyric();
+            maybePrefetchNextTrack(rel, dur);
 
             // Khi nghe hết đoạn chapter trong video dài -> tự chuyển sang bài tiếp theo
             if (et > st && !playerIsPaused() && !chapterAdvanceLocked && cur >= et - 0.15) {
@@ -4640,7 +4845,7 @@
             await selectTrack(idx, true);
         });
 
-        addYtBtn.addEventListener('click', handleAddYouTube);
+        addYtBtn.addEventListener('click', () => handleAddYouTube());
         ytUrlInput.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') {
                 e.preventDefault();

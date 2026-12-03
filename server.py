@@ -1005,6 +1005,118 @@ def build_youtube_embed_fallback(url: str, video_id: str, reason: str = "", manu
     }
 
 
+SEARCH_CACHE = {}
+SEARCH_CACHE_LOCK = threading.Lock()
+SEARCH_CACHE_TTL_SEC = 1800
+SEARCH_CACHE_MAX_ITEMS = 64
+
+
+def search_youtube_songs(query: str, limit: int = 5):
+    """Tìm nhanh top 5 video YouTube theo tên bài hát (ưu tiên HTML ytInitialData, fallback ytsearch5) kèm cache RAM."""
+    clean_q = re.sub(r"\s+", " ", (query or "").strip())
+    if not clean_q:
+        raise ValueError("Vui lòng nhập tên bài hát để tìm kiếm.")
+    limit = max(1, min(10, int(limit or 5)))
+    cache_key = (clean_q.lower(), limit)
+    now = time.time()
+
+    with SEARCH_CACHE_LOCK:
+        cached = SEARCH_CACHE.get(cache_key)
+        if cached and cached[0] > now:
+            return copy.deepcopy(cached[1])
+
+    results = []
+    # Cách 1: parse ytInitialData từ trang tìm kiếm YouTube (nhanh ~1.5s, không đụng YOUTUBE_COOKIES)
+    try:
+        search_url = "https://www.youtube.com/results?" + urllib.parse.urlencode({"search_query": clean_q})
+        html = http_get_text(search_url, timeout=6.0)
+        m = re.search(r"var\s+ytInitialData\s*=\s*(\{.*?\});\s*</script>", html, re.S)
+        if m:
+            data = json.loads(m.group(1))
+            seen_ids = set()
+
+            def walk(obj):
+                if len(results) >= limit:
+                    return
+                if isinstance(obj, dict):
+                    vr = obj.get("videoRenderer")
+                    if isinstance(vr, dict):
+                        vid = (vr.get("videoId") or "").strip()
+                        runs = (vr.get("title") or {}).get("runs") or []
+                        title = "".join(str(r.get("text") or "") for r in runs).strip()
+                        owner_runs = (vr.get("ownerText") or vr.get("longBylineText") or {}).get("runs") or []
+                        artist = "".join(str(r.get("text") or "") for r in owner_runs).strip() or "YouTube"
+                        dur_txt = ((vr.get("lengthText") or {}).get("simpleText") or "").strip()
+                        dur_sec = parse_timestamp_seconds(dur_txt) if dur_txt else 0.0
+                        thumbs = ((vr.get("thumbnail") or {}).get("thumbnails") or [])
+                        thumb_url = (
+                            thumbs[-1].get("url")
+                            if thumbs and isinstance(thumbs[-1], dict) and thumbs[-1].get("url")
+                            else (f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg" if vid else "")
+                        )
+                        if vid and title and vid not in seen_ids:
+                            seen_ids.add(vid)
+                            results.append({
+                                "videoId": vid,
+                                "title": title,
+                                "artist": artist,
+                                "duration": max(0.0, float(dur_sec or 0)),
+                                "thumbnail": thumb_url,
+                                "url": f"https://www.youtube.com/watch?v={vid}",
+                            })
+                        return
+                    for v in obj.values():
+                        walk(v)
+                elif isinstance(obj, list):
+                    for v in obj:
+                        walk(v)
+
+            walk(data)
+    except Exception:
+        results = []
+
+    # Cách 2: fallback sang yt-dlp ytsearch5 nếu HTML search bị chặn/rỗng
+    if not results and yt_dlp is not None:
+        ydl_opts = build_base_ydl_opts(cookie_path=None, silent=True)
+        ydl_opts["extract_flat"] = True
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(f"ytsearch{limit}:{clean_q}", download=False)
+            for entry in ((info or {}).get("entries") or []):
+                if not isinstance(entry, dict):
+                    continue
+                vid = (entry.get("id") or "").strip()
+                title = (entry.get("title") or "").strip()
+                if not vid or not title:
+                    continue
+                thumbs = entry.get("thumbnails") or []
+                thumb_url = (
+                    thumbs[-1].get("url")
+                    if thumbs and isinstance(thumbs[-1], dict) and thumbs[-1].get("url")
+                    else f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+                )
+                results.append({
+                    "videoId": vid,
+                    "title": title,
+                    "artist": entry.get("channel") or entry.get("uploader") or "YouTube",
+                    "duration": float(entry.get("duration") or 0),
+                    "thumbnail": thumb_url,
+                    "url": f"https://www.youtube.com/watch?v={vid}",
+                })
+                if len(results) >= limit:
+                    break
+        except Exception as exc:
+            raise RuntimeError(f"Không tìm thấy bài hát: {exc}") from exc
+
+    if results:
+        with SEARCH_CACHE_LOCK:
+            if len(SEARCH_CACHE) >= SEARCH_CACHE_MAX_ITEMS:
+                oldest_k = min(SEARCH_CACHE, key=lambda k: SEARCH_CACHE[k][0])
+                SEARCH_CACHE.pop(oldest_k, None)
+            SEARCH_CACHE[cache_key] = (now + SEARCH_CACHE_TTL_SEC, copy.deepcopy(results))
+    return results
+
+
 def extract_youtube_resource(url: str, mode: str = "auto", split_chapters: bool = True, manual_tracklist: str = ""):
     clean_url = url.strip()
     parsed = urllib.parse.urlparse(clean_url)
@@ -1140,6 +1252,18 @@ class ChristmasMusicHandler(BaseHTTPRequestHandler):
             else:
                 results = search_lrclib(q, duration=dur, limit=8)
             return self.send_json(200, {"results": results})
+
+        if path == "/api/search":
+            qs = urllib.parse.parse_qs(parsed.query)
+            q = (qs.get("q") or [""])[0]
+            limit = int((qs.get("limit") or ["5"])[0] or 5)
+            try:
+                results = search_youtube_songs(q, limit=limit)
+                return self.send_json(200, {"results": results})
+            except ValueError as exc:
+                return self.send_json(400, {"error": str(exc)})
+            except Exception as exc:
+                return self.send_json(500, {"error": str(exc)})
 
         if path == "/api/youtube":
             qs = urllib.parse.parse_qs(parsed.query)
