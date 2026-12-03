@@ -647,9 +647,11 @@ def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklis
                 if m not in captured_logs:
                     captured_logs.append(m)
             err_lower = str(exc).lower() + " " + " ".join(attempt_logs).lower()
+            all_err_lower = err_lower + " " + " ".join(captured_logs).lower()
+            is_rate_limited = "429" in all_err_lower or "too many requests" in all_err_lower
             if "not a bot" in err_lower or "sign in to confirm" in err_lower or "cookies are no longer valid" in err_lower:
                 bot_exc = exc
-            if is_last or not any(tok in err_lower for tok in retryable_tokens):
+            if is_last or is_rate_limited or not any(tok in err_lower for tok in retryable_tokens):
                 diag = "; ".join(captured_logs[-3:])
                 if diag:
                     print(f"[yt-dlp] All attempts failed for {clean_url}: {diag}", file=sys.stderr)
@@ -657,7 +659,7 @@ def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklis
                 if diag and " | " not in str(chosen_exc):
                     chosen_exc = RuntimeError(f"{chosen_exc} | {diag}")
                 vid_fallback = "" if is_facebook else extract_youtube_video_id(clean_url)
-                if vid_fallback and any(tok in err_lower for tok in (*retryable_tokens, "429", "too many requests")):
+                if vid_fallback:
                     return build_youtube_embed_fallback(
                         clean_url,
                         vid_fallback,
@@ -1117,6 +1119,7 @@ class ChristmasMusicHandler(BaseHTTPRequestHandler):
                 "cookieAuthed": ck_meta["cookieAuthed"],
                 "cookieFormat": ck_meta["cookieFormat"],
                 "jsRuntime": js_rt,
+                "embedFallbackSupport": True,
             })
 
         if path == "/api/playlist":
