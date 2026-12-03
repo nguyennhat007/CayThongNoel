@@ -282,8 +282,8 @@ def clean_song_title(title: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def fetch_best_lrclib_lyrics(title: str, artist: str = "", duration: float = 0):
-    """Tìm lời đồng bộ phù hợp nhất từ LRCLIB."""
+def fetch_best_lrclib_lyrics(title: str, artist: str = "", duration: float = 0, return_meta: bool = False):
+    """Tìm lời đồng bộ phù hợp nhất từ LRCLIB (ưu tiên sát thời lượng <= 12s)."""
     clean_title = clean_song_title(title)
     paren_parts = re.findall(r"\(([^)]{3,40})\)", title)
     queries = []
@@ -297,15 +297,19 @@ def fetch_best_lrclib_lyrics(title: str, artist: str = "", duration: float = 0):
     if title and title != clean_title:
         queries.append(title)
 
+    loose_candidate = None
     for q in queries:
         candidates = search_lrclib(q, duration=duration, limit=5)
         if not candidates:
             continue
         best = candidates[0]
-        # Nếu bài có duration chuẩn, ưu tiên khớp trong biên độ hợp lý (±35s cho remix/cover)
-        if not duration or best["durDiff"] <= 35:
-            return best["lyrics"]
-    return []
+        if not duration or best["durDiff"] <= 12:
+            return best if return_meta else best["lyrics"]
+        if best["durDiff"] <= 22 and (loose_candidate is None or best["durDiff"] < loose_candidate["durDiff"]):
+            loose_candidate = best
+    if loose_candidate:
+        return loose_candidate if return_meta else loose_candidate["lyrics"]
+    return None if return_meta else []
 
 
 def parse_timestamp_seconds(ts: str) -> float:
@@ -1308,8 +1312,8 @@ class ChristmasMusicHandler(BaseHTTPRequestHandler):
             dur = float((qs.get("duration") or ["0"])[0] or 0)
             auto_mode = (qs.get("auto") or ["0"])[0] == "1"
             if auto_mode:
-                best_lyrics = fetch_best_lrclib_lyrics(q, artist, dur)
-                results = [{"lyrics": best_lyrics, "durDiff": 0}] if best_lyrics else []
+                best_hit = fetch_best_lrclib_lyrics(q, artist, dur, return_meta=True)
+                results = [{"lyrics": best_hit["lyrics"], "durDiff": best_hit.get("durDiff", 0)}] if best_hit else []
             else:
                 results = search_lrclib(q, duration=dur, limit=8)
             return self.send_json(200, {"results": results})

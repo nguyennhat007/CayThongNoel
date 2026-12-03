@@ -420,9 +420,9 @@
                     Lời bài hát
                 </span>
                 <div class="flex items-center gap-1.5">
-                    <button id="lyricDelayMinusBtn" class="text-[10px] px-1.5 py-0.5 rounded bg-white/8 hover:bg-white/15 text-slate-300 cursor-pointer" title="Lời chạy sớm hơn 0.5s">-0.5s</button>
+                    <button id="lyricDelayMinusBtn" class="text-[10px] px-1.5 py-0.5 rounded bg-white/8 hover:bg-white/15 text-slate-300 cursor-pointer" title="Chỉnh lời chạy chậm hơn 0.5s">-0.5s</button>
                     <span id="lyricOffsetLabel" class="text-[10px] font-mono text-emerald-300">0.0s</span>
-                    <button id="lyricDelayPlusBtn" class="text-[10px] px-1.5 py-0.5 rounded bg-white/8 hover:bg-white/15 text-slate-300 cursor-pointer" title="Lời chạy trễ hơn 0.5s">+0.5s</button>
+                    <button id="lyricDelayPlusBtn" class="text-[10px] px-1.5 py-0.5 rounded bg-white/8 hover:bg-white/15 text-slate-300 cursor-pointer" title="Chỉnh lời chạy sớm hơn 0.5s (khi nhạc nhanh hơn lời)">+0.5s</button>
                     <button id="toggleLyricsSearchBtn" class="text-[10px] text-emerald-300/90 hover:text-emerald-200 cursor-pointer px-1" title="Tìm lời bài hát đồng bộ theo tên">🔍</button>
                     <button id="collapseSideLyricsBtn" class="text-[10px] text-slate-400 hover:text-white cursor-pointer px-1">✕</button>
                 </div>
@@ -2651,8 +2651,8 @@
                 const tokens = joined.match(tokenRegex) || [];
                 const spokenTokens = tokens.filter(tk => !/^\s+$/.test(tk) && !/^[♪•\-—,.!?;:"'()\[\]]+$/.test(tk));
                 const totalWeight = Math.max(1, spokenTokens.reduce((acc, tk) => acc + Math.max(1, Math.min(6, Array.from(tk).length * 0.65)), 0));
-                const activeSpan = lineSpan * 0.90;
-                let cursorT = lineStart;
+                const activeSpan = lineSpan * 0.94;
+                let cursorT = lineStart + Math.min(0.06, lineSpan * 0.02);
                 let sIdx = 0;
 
                 tokens.forEach((tk) => {
@@ -2696,11 +2696,13 @@
             if (!state.showOrbitLyrics) return;
             if (!lyricsData.length) return;
 
+            const hasStarted = !playerIsPaused() || playerGetCurrentTime() > 0.05;
+            if (hasStarted) syncActiveLyric();
+
             const activeIdx = state.activeLyricIndex;
             const currentLine = lyricsData[activeIdx];
             if (!currentLine || !currentLine.text) return;
 
-            const hasStarted = !playerIsPaused() || playerGetCurrentTime() > 0.05;
             const text = hasStarted ? currentLine.text : '♪ Nhấn ▶ để phát nhạc — 漫步香港 1999 ♪';
 
             const track = playlist[currentTrackIndex];
@@ -2766,16 +2768,17 @@
                 if (_lyricVoiceState.lineKey !== lineKey || dtAudio < -0.25 || dtAudio > 0.65) {
                     _lyricVoiceState = { lineKey, cursorT: effectiveTime, lastClockT: effectiveTime };
                 } else if (dtAudio > 0) {
-                    // Khi ca sĩ nhả chữ (vocalPulse cao), con trỏ chữ chạy nhanh theo tiếng hát; lúc ngắt nghỉ thì chậm lại
-                    const rate = 0.42 + vPulse * 1.45;
-                    let nextCursor = _lyricVoiceState.cursorT + dtAudio * rate;
-                    const minBound = Math.max(currentLine.time, effectiveTime - 0.42);
-                    const maxBound = Math.min(currentLine.time + span, effectiveTime + 0.42);
+                    // Bám sát thời gian thực tế, tăng tốc nhẹ khi ca sĩ nhả chữ để không bị trễ nhịp sau nhạc
+                    const rate = 0.85 + vPulse * 0.70;
+                    const spring = (effectiveTime - _lyricVoiceState.cursorT) * 2.5 * dtAudio;
+                    let nextCursor = _lyricVoiceState.cursorT + dtAudio * rate + spring;
+                    const minBound = Math.max(currentLine.time, effectiveTime - 0.10);
+                    const maxBound = Math.min(currentLine.time + span, effectiveTime + 0.18);
                     nextCursor = Math.max(minBound, Math.min(maxBound, nextCursor));
                     _lyricVoiceState.cursorT = nextCursor;
                     _lyricVoiceState.lastClockT = effectiveTime;
                 }
-                phraseTime = _lyricVoiceState.cursorT;
+                phraseTime = _lyricVoiceState.cursorT + 0.08;
             }
 
             lineMetrics.forEach((metric, lineIdx) => {
@@ -3196,6 +3199,10 @@
                                         if (active && !active.duration) {
                                             active.duration = chapDur;
                                             renderPlaylistUI();
+                                            if (active._lyricsMatchedNoDur && !active._recheckedLyricsWithDur) {
+                                                active._recheckedLyricsWithDur = true;
+                                                autoFetchTrackLyrics(active, true);
+                                            }
                                         }
                                     }
                                 }
@@ -3876,6 +3883,36 @@
             } catch { /* bỏ qua nếu trình duyệt hạn chế */ }
         }
 
+        function autoFetchTrackLyrics(track, forceWithDuration = false) {
+            if (!track || !(isExternalStreamTrack(track) || isEmbedTrack(track)) || !location.protocol.startsWith('http')) return;
+            const durSec = getTrackDuration(track);
+            if (!forceWithDuration && ((track.lyrics && track.lyrics.length > 0) || track._checkedLyrics)) return;
+            if (forceWithDuration && (!durSec || durSec <= 0)) return;
+
+            track._checkedLyrics = true;
+            const matchedNoDur = !durSec;
+            const cleanQ = (track.title || '').replace(/\([^)]*\)|\[[^\]]*\]/g, '').trim();
+            if (!cleanQ) return;
+
+            fetch(`/api/lyrics?q=${encodeURIComponent(cleanQ)}&artist=${encodeURIComponent(track.artist || '')}&duration=${encodeURIComponent(durSec || 0)}&auto=1`)
+                .then(r => r.ok ? r.json() : null)
+                .then((data) => {
+                    const hit = data?.results?.[0];
+                    if (hit && hit.lyrics && hit.lyrics.length > 0 && (!durSec || !hit.durDiff || hit.durDiff <= 22)) {
+                        track.lyrics = hit.lyrics;
+                        track._lyricsMatchedNoDur = matchedNoDur;
+                        savePlaylist();
+                        if (playlist[currentTrackIndex]?.id === track.id) {
+                            lyricsData = hit.lyrics;
+                            state.activeLyricIndex = 0;
+                            lyricsSearchBox.classList.add('hidden');
+                            renderSideLyricsList();
+                            syncActiveLyric();
+                        }
+                    }
+                }).catch(() => {});
+        }
+
         function getPlayableAudioSrc(track) {
             if (!track || !track.audioUrl) return '';
             // Đối với YouTube / Facebook trên HTTP, đi qua proxy cục bộ để AnalyserNode đọc được sóng nhạc không dính CORS
@@ -3973,27 +4010,7 @@
             renderSideLyricsList();
 
             // Tự thử tìm lyrics LRCLIB bất đồng bộ để không làm chậm lúc tách link
-            if ((isExternalStreamTrack(track) || isEmbedTrack(track)) && (!track.lyrics || track.lyrics.length === 0) && !track._checkedLyrics && location.protocol.startsWith('http')) {
-                track._checkedLyrics = true;
-                const cleanQ = (track.title || '').replace(/\([^)]*\)|\[[^\]]*\]/g, '').trim();
-                if (cleanQ) {
-                    fetch(`/api/lyrics?q=${encodeURIComponent(cleanQ)}&artist=${encodeURIComponent(track.artist || '')}&duration=${encodeURIComponent(durSec || 0)}&auto=1`)
-                        .then(r => r.ok ? r.json() : null)
-                        .then((data) => {
-                            const hit = data?.results?.[0];
-                            if (hit && hit.lyrics && hit.lyrics.length > 0 && (!hit.durDiff || hit.durDiff <= 30)) {
-                                track.lyrics = hit.lyrics;
-                                savePlaylist();
-                                if (playlist[currentTrackIndex]?.id === track.id) {
-                                    lyricsData = hit.lyrics;
-                                    state.activeLyricIndex = 0;
-                                    lyricsSearchBox.classList.add('hidden');
-                                    renderSideLyricsList();
-                                }
-                            }
-                        }).catch(() => {});
-                }
-            }
+            autoFetchTrackLyrics(track, false);
 
             let playableSrc = '';
             if (isEmbedTrack(track)) {
@@ -4490,7 +4507,7 @@
             const track = playlist[currentTrackIndex];
             if (!track) return;
             const next = Math.round(((track.lyricOffset || 0) + deltaSec) * 10) / 10;
-            track.lyricOffset = Math.max(-30, Math.min(30, next));
+            track.lyricOffset = Math.max(-60, Math.min(60, next));
             lyricOffsetLabel.textContent = (track.lyricOffset > 0 ? '+' : '') + track.lyricOffset.toFixed(1) + 's';
             syncActiveLyric();
             savePlaylist();
