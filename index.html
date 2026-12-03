@@ -4,6 +4,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>Cây Thông Noel 3D — Merry Christmas 2026</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
     <!-- Tailwind CSS -->
     <script src="https://cdn.tailwindcss.com"></script>
     <!-- Three.js r128 + Post-processing UnrealBloom -->
@@ -32,6 +35,12 @@
             font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
             color: #e2e8f0;
             touch-action: none;
+            -webkit-font-smoothing: antialiased;
+        }
+
+        .font-mono {
+            font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-variant-numeric: tabular-nums;
         }
 
         /* Canvas WebGL 3D & Canvas lớp phủ */
@@ -59,44 +68,67 @@
 
         /* Hiệu ứng kính mờ tinh tế cho bảng điều khiển & trình phát nhạc */
         .glass-panel {
-            background: rgba(8, 12, 18, 0.74);
-            backdrop-filter: blur(14px);
-            -webkit-backdrop-filter: blur(14px);
-            border: 1px solid rgba(255, 255, 255, 0.12);
-            box-shadow: 0 10px 36px rgba(0, 0, 0, 0.78);
+            background: linear-gradient(155deg, rgba(13, 21, 34, 0.78) 0%, rgba(7, 11, 19, 0.88) 100%);
+            backdrop-filter: blur(20px) saturate(145%);
+            -webkit-backdrop-filter: blur(20px) saturate(145%);
+            border: 1px solid rgba(255, 255, 255, 0.13);
+            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 16px 40px rgba(0, 0, 0, 0.72);
+        }
+
+        .tab-pill-active {
+            border-color: rgba(52, 211, 153, 0.48) !important;
+            color: #6ee7b7 !important;
+            background: linear-gradient(145deg, rgba(16, 185, 129, 0.22) 0%, rgba(10, 22, 30, 0.86) 100%) !important;
+            box-shadow: inset 0 1px 0 rgba(167, 243, 208, 0.18), 0 6px 20px rgba(16, 185, 129, 0.18) !important;
+        }
+
+        @keyframes cardPopIn {
+            from { opacity: 0; transform: translateY(6px) scale(0.985); }
+            to { opacity: 1; transform: translateY(0) scale(1); }
+        }
+        .card-animate:not(.hidden) {
+            animation: cardPopIn 0.22s cubic-bezier(0.16, 1, 0.3, 1);
         }
 
         /* Thanh trượt tùy chỉnh */
         input[type="range"] {
             -webkit-appearance: none;
             appearance: none;
-            background: rgba(255, 255, 255, 0.14);
-            height: 5px;
+            background: rgba(255, 255, 255, 0.13);
+            height: 4px;
             border-radius: 999px;
             outline: none;
+            cursor: pointer;
+            transition: background 0.15s ease;
+        }
+        input[type="range"]:hover {
+            background: rgba(255, 255, 255, 0.2);
         }
 
         input[type="range"]::-webkit-slider-thumb {
             -webkit-appearance: none;
             appearance: none;
-            width: 13px;
-            height: 13px;
+            width: 12px;
+            height: 12px;
             border-radius: 50%;
-            background: #4ade80;
+            background: #6ee7b7;
             cursor: pointer;
-            box-shadow: 0 0 10px rgba(74, 222, 128, 0.75);
-            transition: transform 0.15s ease;
+            border: 1.5px solid rgba(6, 78, 59, 0.6);
+            box-shadow: 0 0 10px rgba(52, 211, 153, 0.7);
+            transition: transform 0.15s ease, box-shadow 0.15s ease;
         }
 
         input[type="range"]::-webkit-slider-thumb:hover {
-            transform: scale(1.18);
+            transform: scale(1.22);
+            box-shadow: 0 0 14px rgba(110, 231, 183, 0.95);
         }
 
         /* Nút chọn bảng màu, kiểu đèn & hẹn giờ */
         .theme-btn.active, .sleep-btn.active, .led-mode-btn.active {
-            background: rgba(74, 222, 128, 0.2);
-            border-color: rgba(74, 222, 128, 0.6);
-            color: #86efac;
+            background: rgba(16, 185, 129, 0.22);
+            border-color: rgba(52, 211, 153, 0.58);
+            color: #a7f3d0;
+            box-shadow: 0 0 12px rgba(16, 185, 129, 0.18);
         }
 
         /* Kéo thả sắp xếp lại playlist */
@@ -171,13 +203,14 @@
     <div id="ytEmbedHost" class="fixed bottom-0 right-0 w-1 h-1 opacity-0 pointer-events-none overflow-hidden" aria-hidden="true"><div id="ytEmbedPlayer"></div></div>
     <input id="mediaFileInput" type="file" accept="audio/*,video/*,.lrc" multiple class="hidden">
 
-    <!-- Gợi ý thao tác nhẹ nhàng ở phía trên -->
-    <div id="hintBadge" class="ui-layer pointer-events-none fixed top-5 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-full glass-panel text-[11px] sm:text-xs text-slate-300/85 tracking-wide transition-opacity duration-700 whitespace-nowrap z-10">
-        Xoay tự do 360° • Cuộn thu phóng • H: Cinema • F: Toàn màn hình
+    <!-- Gợi ý thao tác nhẹ nhàng ở góc trên trái trên desktop (tránh đè nút trên mobile) -->
+    <div id="hintBadge" class="ui-layer pointer-events-none hidden md:flex items-center gap-2 fixed top-4 left-4 px-3.5 py-1.5 rounded-full glass-panel text-[11px] text-slate-300/85 tracking-wide transition-opacity duration-700 whitespace-nowrap z-10">
+        <span class="w-1.5 h-1.5 rounded-full bg-emerald-400/80"></span>
+        <span>Xoay 360° • Cuộn thu phóng • <span class="text-slate-100 font-mono">H</span> Cinema • <span class="text-slate-100 font-mono">F</span> Toàn màn hình</span>
     </div>
 
     <!-- Khu vực nút điều khiển nổi góc trên phải -->
-    <div id="uiTopBar" class="ui-layer fixed top-4 right-4 z-20 flex flex-col items-end gap-2">
+    <div id="uiTopBar" class="ui-layer fixed top-3 right-3 sm:top-4 sm:right-4 z-20 flex flex-col items-end gap-2">
         <div class="flex items-center gap-1.5">
             <button id="closeUpBtn"
                 class="glass-panel hover:bg-white/10 active:scale-95 transition-all text-slate-200 px-3 py-2 rounded-full text-xs font-medium flex items-center gap-1.5 cursor-pointer"
@@ -203,7 +236,7 @@
         </div>
 
         <!-- Bảng điều khiển kính mờ (mặc định ẩn) -->
-        <div id="controlsPanel" class="hidden glass-panel rounded-2xl p-4 w-72 space-y-4 text-xs text-slate-200 transition-all">
+        <div id="controlsPanel" class="hidden card-animate glass-panel rounded-2xl p-4 w-[calc(100vw-1.5rem)] max-w-[300px] sm:w-76 max-h-[75vh] overflow-y-auto lyrics-scroll space-y-3.5 text-xs text-slate-200 transition-all">
             <div class="flex items-center gap-2">
                 <button id="playPauseBtn"
                     class="flex-1 bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/30 text-emerald-300 font-medium py-2 px-3 rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5">
@@ -310,33 +343,33 @@
     </div>
 
     <!-- MỤC NHẠC ĐANG PHÁT, PLAYLIST YOUTUBE, MIX ÂM NỀN & LYRICS -->
-    <div id="musicDock" class="ui-layer fixed bottom-3 left-3 right-3 sm:right-auto sm:bottom-4 sm:left-4 sm:w-80 z-20 flex flex-col gap-2">
+    <div id="musicDock" class="ui-layer fixed bottom-3 left-3 right-3 sm:right-auto sm:bottom-4 sm:left-4 sm:w-[356px] z-20 flex flex-col gap-2">
         <!-- Thanh chuyển đổi nhanh ngăn Lyrics / Playlist / Chill & Bật tắt Lyrics trên cây -->
         <div class="flex items-center gap-1.5 self-start flex-wrap">
             <button id="tabLyricsBtn"
-                class="glass-panel px-2.5 py-1 rounded-full text-[11px] font-medium text-emerald-300 border border-emerald-400/40 cursor-pointer transition-all hover:bg-white/10">
+                class="glass-panel px-2.5 py-1.5 rounded-full text-[11px] font-medium tab-pill-active cursor-pointer transition-all hover:bg-white/10 active:scale-95">
                 ♪ Lyrics
             </button>
             <button id="tabPlaylistBtn"
-                class="glass-panel px-2.5 py-1 rounded-full text-[11px] font-medium text-slate-300 cursor-pointer transition-all hover:bg-white/10 flex items-center gap-1">
+                class="glass-panel px-2.5 py-1.5 rounded-full text-[11px] font-medium text-slate-300 cursor-pointer transition-all hover:bg-white/10 active:scale-95 flex items-center gap-1">
                 <span>☰ Playlist</span>
                 <span id="playlistCountBadge" class="px-1.5 py-0.2 rounded-full bg-emerald-500/25 text-emerald-300 text-[10px] font-mono">1</span>
             </button>
             <button id="tabChillBtn"
-                class="glass-panel px-2.5 py-1 rounded-full text-[11px] font-medium text-slate-300 cursor-pointer transition-all hover:bg-white/10 flex items-center gap-1"
+                class="glass-panel px-2.5 py-1.5 rounded-full text-[11px] font-medium text-slate-300 cursor-pointer transition-all hover:bg-white/10 active:scale-95 flex items-center gap-1"
                 title="Mix tiếng mưa/lửa trại & Hẹn giờ tắt nhạc">
                 <span>🎛 Chill</span>
                 <span id="sleepBadge" class="hidden px-1.5 rounded-full bg-amber-500/25 text-amber-300 text-[10px] font-mono"></span>
             </button>
             <button id="toggleOrbitLyricsBtn"
-                class="glass-panel px-2.5 py-1 rounded-full text-[11px] font-medium text-emerald-300 border border-emerald-400/40 cursor-pointer transition-all hover:bg-white/10"
+                class="glass-panel px-2.5 py-1.5 rounded-full text-[11px] font-medium tab-pill-active cursor-pointer transition-all hover:bg-white/10 active:scale-95"
                 title="Bật hoặc tắt hiển thị lời bài hát chạy ở trước cây thông">
                 ✨ Ở cây: Bật
             </button>
         </div>
 
         <!-- Bảng Mix tiếng nền (Mưa / Lửa trại) & Hẹn giờ tắt nhạc -->
-        <div id="chillMixerCard" class="hidden flex-col glass-panel rounded-2xl p-3.5 space-y-3 text-xs">
+        <div id="chillMixerCard" class="hidden card-animate flex-col glass-panel rounded-2xl p-3.5 space-y-3 text-xs">
             <div class="flex items-center justify-between pb-1.5 border-b border-white/10">
                 <span class="text-[10px] uppercase tracking-wider text-emerald-300/90 font-semibold">Không gian Chill & Hẹn giờ</span>
                 <button id="collapseChillBtn" class="text-[10px] text-slate-400 hover:text-white cursor-pointer px-1">✕</button>
@@ -380,7 +413,7 @@
         </div>
 
         <!-- Bảng Lyrics đồng bộ bên cạnh cây thông -->
-        <div id="sideLyricsCard" class="hidden flex-col glass-panel rounded-2xl p-3.5 max-h-48 sm:max-h-64 space-y-2">
+        <div id="sideLyricsCard" class="hidden card-animate flex-col glass-panel rounded-2xl p-3.5 max-h-52 sm:max-h-68 space-y-2">
             <div class="flex items-center justify-between pb-1.5 border-b border-white/10">
                 <span class="text-[10px] uppercase tracking-wider text-emerald-300/90 font-semibold flex items-center gap-1.5">
                     <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
@@ -416,7 +449,7 @@
         </div>
 
         <!-- Bảng Playlist & Thêm nhạc YouTube -->
-        <div id="playlistCard" class="hidden flex-col glass-panel rounded-2xl p-3.5 max-h-64 sm:max-h-72 space-y-2.5">
+        <div id="playlistCard" class="hidden card-animate flex-col glass-panel rounded-2xl p-3.5 max-h-72 sm:max-h-80 space-y-2.5">
             <div class="flex items-center justify-between pb-1.5 border-b border-white/10">
                 <span class="text-[10px] uppercase tracking-wider text-emerald-300/90 font-semibold flex items-center gap-1.5">
                     <span>Danh sách phát</span>
@@ -468,10 +501,10 @@
         </div>
 
         <!-- Thẻ Nhạc đang phát -->
-        <div class="glass-panel rounded-2xl p-3 space-y-2.5">
-            <div class="flex items-center gap-2.5">
+        <div class="glass-panel rounded-2xl p-3.5 space-y-2.5">
+            <div class="flex items-center gap-3">
                 <!-- Ảnh bìa bài hát + sóng nhạc -->
-                <div class="relative w-11 h-11 rounded-xl overflow-hidden shrink-0 border border-white/15 bg-slate-900">
+                <div class="relative w-12 h-12 rounded-xl overflow-hidden shrink-0 border border-white/15 ring-1 ring-emerald-400/20 shadow-lg shadow-black/50 bg-slate-900">
                     <img id="albumCover" src="music/cover.jpg" alt="Cover" class="w-full h-full object-cover" onerror="this.style.display='none'">
                     <div id="eqOverlay" class="eq-paused absolute inset-0 bg-black/35 flex items-end justify-center gap-0.5 p-1.5">
                         <span class="eq-bar w-1 h-3 bg-emerald-400 rounded-full" style="animation-delay: 0s;"></span>
@@ -484,21 +517,21 @@
                 <!-- Tên bài hát & nghệ sĩ -->
                 <div class="min-w-0 flex-1">
                     <div class="flex items-center gap-1.5">
-                        <span id="trackFormatBadge" class="text-[9px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 font-semibold shrink-0">M4A</span>
-                        <p id="trackTitle" class="text-xs font-semibold text-white truncate">漫步香港 1999</p>
+                        <span id="trackFormatBadge" class="text-[9px] uppercase tracking-wider px-1.5 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 font-mono font-semibold shrink-0">M4A</span>
+                        <p id="trackTitle" class="text-[13px] font-semibold text-white truncate tracking-tight">漫步香港 1999</p>
                     </div>
                     <p id="trackArtist" class="text-[11px] text-slate-400 truncate mt-0.5">李佳隆 (JelloRio) • Nhạc nền</p>
                 </div>
 
                 <!-- Cụm điều khiển Trước / Phát / Tiếp -->
                 <div class="flex items-center gap-1 shrink-0">
-                    <button id="prevTrackBtn" class="w-7 h-7 rounded-full hover:bg-white/10 text-slate-300 hover:text-white flex items-center justify-center text-[11px] cursor-pointer transition-all" title="Bài trước">⏮</button>
+                    <button id="prevTrackBtn" class="w-7 h-7 rounded-full hover:bg-white/10 text-slate-300 hover:text-white flex items-center justify-center text-[11px] cursor-pointer transition-all active:scale-90" title="Bài trước">⏮</button>
                     <button id="audioPlayBtn"
-                        class="w-9 h-9 rounded-full bg-emerald-500/25 hover:bg-emerald-500/40 border border-emerald-400/50 text-emerald-200 flex items-center justify-center shrink-0 transition-all cursor-pointer active:scale-95"
+                        class="w-10 h-10 rounded-full bg-gradient-to-br from-emerald-400/35 to-teal-500/25 hover:from-emerald-400/50 hover:to-teal-500/40 border border-emerald-300/55 text-emerald-100 shadow-[0_0_18px_rgba(52,211,153,0.28)] hover:shadow-[0_0_24px_rgba(52,211,153,0.45)] flex items-center justify-center shrink-0 transition-all cursor-pointer active:scale-95"
                         title="Phát / Tạm dừng nhạc">
                         <span id="audioPlayIcon" class="text-xs ml-0.5">▶</span>
                     </button>
-                    <button id="nextTrackBtn" class="w-7 h-7 rounded-full hover:bg-white/10 text-slate-300 hover:text-white flex items-center justify-center text-[11px] cursor-pointer transition-all" title="Bài tiếp theo">⏭</button>
+                    <button id="nextTrackBtn" class="w-7 h-7 rounded-full hover:bg-white/10 text-slate-300 hover:text-white flex items-center justify-center text-[11px] cursor-pointer transition-all active:scale-90" title="Bài tiếp theo">⏭</button>
                 </div>
             </div>
 
@@ -506,8 +539,8 @@
             <div class="space-y-1.5">
                 <input id="audioSeekBar" type="range" min="0" max="100" step="0.1" value="0" class="w-full">
                 <div class="flex items-center justify-between text-[10px] font-mono text-slate-400">
-                    <span id="currentTimeLabel">00:00</span>
-                    <div class="flex items-center gap-2">
+                    <span id="currentTimeLabel" class="w-9">00:00</span>
+                    <div class="flex items-center gap-1.5">
                         <!-- Chế độ hiển thị Lyrics -->
                         <button id="lyricsModeBtn"
                             class="text-[10px] font-sans px-2 py-0.5 rounded-full bg-white/8 hover:bg-white/15 border border-white/12 text-emerald-300 transition-all cursor-pointer"
@@ -515,16 +548,16 @@
                             Lyrics: Cả hai
                         </button>
                         <!-- Phát ngẫu nhiên -->
-                        <button id="shuffleBtn" class="text-slate-500 hover:text-emerald-300 cursor-pointer transition-colors" title="Phát ngẫu nhiên: Tắt">🔀</button>
+                        <button id="shuffleBtn" class="w-6 h-6 rounded-full hover:bg-white/10 flex items-center justify-center text-slate-500 hover:text-emerald-300 cursor-pointer transition-all" title="Phát ngẫu nhiên: Tắt">🔀</button>
                         <!-- Lặp danh sách / 1 bài -->
-                        <button id="repeatModeBtn" class="text-slate-300 hover:text-emerald-300 cursor-pointer" title="Lặp toàn bộ playlist">🔁</button>
+                        <button id="repeatModeBtn" class="w-6 h-6 rounded-full hover:bg-white/10 flex items-center justify-center text-slate-300 hover:text-emerald-300 cursor-pointer transition-all" title="Lặp toàn bộ playlist">🔁</button>
                         <!-- Đổi / thêm file nhạc / LRC -->
-                        <button id="loadMediaBtn" class="text-slate-300 hover:text-emerald-300 cursor-pointer" title="Thêm file nhạc/video (.mp3, .m4a, .mp4) hoặc lời (.lrc)">📂</button>
+                        <button id="loadMediaBtn" class="w-6 h-6 rounded-full hover:bg-white/10 flex items-center justify-center text-slate-300 hover:text-emerald-300 cursor-pointer transition-all" title="Thêm file nhạc/video (.mp3, .m4a, .mp4) hoặc lời (.lrc)">📂</button>
                     </div>
-                    <span id="durationLabel">03:41</span>
+                    <span id="durationLabel" class="w-9 text-right">03:41</span>
                 </div>
                 <!-- Thanh tăng giảm âm lượng -->
-                <div class="flex items-center gap-2 pt-1 border-t border-white/10">
+                <div class="flex items-center gap-2 pt-1.5 border-t border-white/10">
                     <button id="muteBtn" class="text-xs text-slate-300 hover:text-white cursor-pointer w-5 text-center shrink-0" title="Tắt / Bật tiếng">🔊</button>
                     <input id="volumeSlider" type="range" min="0" max="1" step="0.02" value="0.85" class="flex-1" aria-label="Âm lượng">
                     <span id="volumeValue" class="text-[10px] font-mono text-emerald-400 w-8 text-right shrink-0">85%</span>
@@ -4296,8 +4329,8 @@
             localStorage.setItem('ascii_christmas_orbit_lyrics_v1', String(on));
 
             toggleOrbitLyricsBtn.textContent = on ? '✨ Ở cây: Bật' : '✨ Ở cây: Tắt';
-            toggleOrbitLyricsBtn.className = 'glass-panel px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer transition-all hover:bg-white/10 ' +
-                (on ? 'text-emerald-300 border border-emerald-400/45' : 'text-slate-400 opacity-85');
+            toggleOrbitLyricsBtn.className = 'glass-panel px-2.5 py-1.5 rounded-full text-[11px] font-medium cursor-pointer transition-all hover:bg-white/10 active:scale-95 ' +
+                (on ? 'tab-pill-active' : 'text-slate-400 opacity-85');
 
             orbitLyricsSwitch.setAttribute('aria-pressed', String(on));
             const knob = orbitLyricsSwitch.querySelector('span');
@@ -4345,12 +4378,12 @@
             chillMixerCard.classList.toggle('hidden', !showChill);
             chillMixerCard.classList.toggle('flex', showChill);
 
-            tabLyricsBtn.className = 'glass-panel px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer transition-all hover:bg-white/10 ' +
-                (showLyrics ? 'text-emerald-300 border border-emerald-400/45' : 'text-slate-300');
-            tabPlaylistBtn.className = 'glass-panel px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer transition-all hover:bg-white/10 flex items-center gap-1 ' +
-                (showPlaylist ? 'text-emerald-300 border border-emerald-400/45' : 'text-slate-300');
-            tabChillBtn.className = 'glass-panel px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer transition-all hover:bg-white/10 flex items-center gap-1 ' +
-                (showChill ? 'text-emerald-300 border border-emerald-400/45' : 'text-slate-300');
+            tabLyricsBtn.className = 'glass-panel px-2.5 py-1.5 rounded-full text-[11px] font-medium cursor-pointer transition-all hover:bg-white/10 active:scale-95 ' +
+                (showLyrics ? 'tab-pill-active' : 'text-slate-300');
+            tabPlaylistBtn.className = 'glass-panel px-2.5 py-1.5 rounded-full text-[11px] font-medium cursor-pointer transition-all hover:bg-white/10 active:scale-95 flex items-center gap-1 ' +
+                (showPlaylist ? 'tab-pill-active' : 'text-slate-300');
+            tabChillBtn.className = 'glass-panel px-2.5 py-1.5 rounded-full text-[11px] font-medium cursor-pointer transition-all hover:bg-white/10 active:scale-95 flex items-center gap-1 ' +
+                (showChill ? 'tab-pill-active' : 'text-slate-300');
 
             syncOrbitLyricsControls();
         }
