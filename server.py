@@ -1,4 +1,5 @@
 import base64
+import copy
 import importlib.util
 import json
 import mimetypes
@@ -9,6 +10,7 @@ import ssl
 import sys
 import sysconfig
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -653,11 +655,28 @@ def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklis
                     print(f"[yt-dlp] All attempts failed for {clean_url}: {diag}", file=sys.stderr)
                 chosen_exc = bot_exc or exc
                 if diag and " | " not in str(chosen_exc):
-                    raise RuntimeError(f"{chosen_exc} | {diag}") from chosen_exc
-                raise chosen_exc
+                    chosen_exc = RuntimeError(f"{chosen_exc} | {diag}")
+                vid_fallback = "" if is_facebook else extract_youtube_video_id(clean_url)
+                if vid_fallback and any(tok in err_lower for tok in (*retryable_tokens, "429", "too many requests")):
+                    return build_youtube_embed_fallback(
+                        clean_url,
+                        vid_fallback,
+                        format_ytdlp_error(chosen_exc),
+                        manual_tracklist=manual_tracklist,
+                    )
+                raise chosen_exc from exc
 
     if not info and last_exc is not None:
-        raise (bot_exc or last_exc)
+        chosen_exc = bot_exc or last_exc
+        vid_fallback = "" if is_facebook else extract_youtube_video_id(clean_url)
+        if vid_fallback:
+            return build_youtube_embed_fallback(
+                clean_url,
+                vid_fallback,
+                format_ytdlp_error(chosen_exc),
+                manual_tracklist=manual_tracklist,
+            )
+        raise chosen_exc
 
     if not info:
         raise RuntimeError("Không lấy được thông tin từ video này.")
@@ -879,17 +898,156 @@ def extract_youtube_playlist(url: str, max_items: int = 30):
     }
 
 
+EXTRACT_CACHE = {}
+EXTRACT_CACHE_LOCK = threading.Lock()
+EXTRACT_CACHE_TTL_SEC = 1800
+EMBED_CACHE_TTL_SEC = 180
+EXTRACT_CACHE_MAX_ITEMS = 128
+
+
+def extract_youtube_video_id(url: str) -> str:
+    clean = (url or "").strip()
+    if not clean:
+        return ""
+    parsed = urllib.parse.urlparse(clean)
+    host = (parsed.netloc or "").lower()
+    if "youtu.be" in host:
+        part = (parsed.path or "").strip("/").split("/")[0]
+        if re.fullmatch(r"[A-Za-z0-9_-]{6,20}", part):
+            return part
+    qs = urllib.parse.parse_qs(parsed.query)
+    if qs.get("v"):
+        cand = qs["v"][0].strip()
+        if re.fullmatch(r"[A-Za-z0-9_-]{6,20}", cand):
+            return cand
+    m = re.search(r"/(?:shorts|live|embed)/([A-Za-z0-9_-]{6,20})", parsed.path or "")
+    return m.group(1) if m else ""
+
+
+def fetch_youtube_oembed(video_id: str):
+    watch_url = f"https://www.youtube.com/watch?v={video_id}"
+    fallback = {
+        "title": f"YouTube ({video_id})",
+        "artist": "YouTube",
+        "thumbnail": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+    }
+    try:
+        oembed_url = "https://www.youtube.com/oembed?" + urllib.parse.urlencode({"url": watch_url, "format": "json"})
+        raw = http_get_text(oembed_url, timeout=5.0)
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return {
+                "title": (data.get("title") or "").strip() or fallback["title"],
+                "artist": (data.get("author_name") or "").strip() or fallback["artist"],
+                "thumbnail": (data.get("thumbnail_url") or "").strip() or fallback["thumbnail"],
+            }
+    except Exception:
+        pass
+    return fallback
+
+
+def build_youtube_embed_fallback(url: str, video_id: str, reason: str = "", manual_tracklist: str = ""):
+    meta = fetch_youtube_oembed(video_id)
+    source_url = f"https://www.youtube.com/watch?v={video_id}"
+    if manual_tracklist and manual_tracklist.strip():
+        chapters = parse_chapters_from_text(manual_tracklist, 0.0)
+        if len(chapters) >= 2:
+            items = []
+            for idx, ch in enumerate(chapters):
+                st = ch["startTime"]
+                et = ch["endTime"]
+                ch_dur = round(et - st, 2) if et > st else 0.0
+                items.append({
+                    "id": f"yt-{video_id}-ch-{idx}-{int(st)}",
+                    "videoId": video_id,
+                    "title": ch["title"],
+                    "artist": f"{meta['artist']} • {meta['title'][:36]}",
+                    "duration": max(0.0, ch_dur),
+                    "startTime": st,
+                    "endTime": et,
+                    "thumbnail": meta["thumbnail"],
+                    "ext": "yt",
+                    "mimeType": "youtube/embed",
+                    "audioUrl": "",
+                    "sourceUrl": source_url,
+                    "type": "yt-embed",
+                    "embedFallback": True,
+                    "fallbackReason": reason,
+                    "lyrics": [],
+                })
+            return {
+                "kind": "playlist",
+                "fromChapters": True,
+                "embedFallback": True,
+                "fallbackReason": reason,
+                "playlistTitle": meta["title"],
+                "items": items,
+            }
+
+    return {
+        "kind": "single",
+        "id": f"yt-{video_id}",
+        "videoId": video_id,
+        "title": meta["title"],
+        "artist": meta["artist"],
+        "duration": 0.0,
+        "thumbnail": meta["thumbnail"],
+        "ext": "yt",
+        "mimeType": "youtube/embed",
+        "audioUrl": "",
+        "sourceUrl": source_url,
+        "type": "yt-embed",
+        "embedFallback": True,
+        "fallbackReason": reason,
+        "lyrics": [],
+    }
+
+
 def extract_youtube_resource(url: str, mode: str = "auto", split_chapters: bool = True, manual_tracklist: str = ""):
     clean_url = url.strip()
     parsed = urllib.parse.urlparse(clean_url)
     qs = urllib.parse.parse_qs(parsed.query)
     has_list = bool(qs.get("list"))
-    has_video = bool(qs.get("v")) or ("youtu.be" in (parsed.netloc or "").lower())
+    vid = extract_youtube_video_id(clean_url)
+    has_video = bool(vid) or bool(qs.get("v")) or ("youtu.be" in (parsed.netloc or "").lower())
     is_playlist_path = "/playlist" in (parsed.path or "").lower()
+    use_playlist = mode == "playlist" or (mode == "auto" and has_list and (is_playlist_path or not has_video))
 
-    if mode == "playlist" or (mode == "auto" and has_list and (is_playlist_path or not has_video)):
-        return extract_youtube_playlist(clean_url)
-    return extract_youtube_audio(clean_url, split_chapters=split_chapters, manual_tracklist=manual_tracklist)
+    if use_playlist:
+        cache_key = ("pl", clean_url)
+    elif vid:
+        cache_key = ("yt", vid, bool(split_chapters), (manual_tracklist or "").strip())
+    else:
+        cache_key = ("raw", clean_url, mode, bool(split_chapters), (manual_tracklist or "").strip())
+
+    now = time.time()
+    with EXTRACT_CACHE_LOCK:
+        cached = EXTRACT_CACHE.get(cache_key)
+        if cached and cached[0] > now:
+            return copy.deepcopy(cached[1])
+
+    if use_playlist:
+        try:
+            result = extract_youtube_playlist(clean_url)
+        except Exception:
+            if vid:
+                result = extract_youtube_audio(
+                    f"https://www.youtube.com/watch?v={vid}",
+                    split_chapters=split_chapters,
+                    manual_tracklist=manual_tracklist,
+                )
+            else:
+                raise
+    else:
+        result = extract_youtube_audio(clean_url, split_chapters=split_chapters, manual_tracklist=manual_tracklist)
+
+    ttl = EMBED_CACHE_TTL_SEC if result.get("embedFallback") else EXTRACT_CACHE_TTL_SEC
+    with EXTRACT_CACHE_LOCK:
+        if len(EXTRACT_CACHE) >= EXTRACT_CACHE_MAX_ITEMS:
+            oldest_key = min(EXTRACT_CACHE, key=lambda k: EXTRACT_CACHE[k][0])
+            EXTRACT_CACHE.pop(oldest_key, None)
+        EXTRACT_CACHE[cache_key] = (now + ttl, copy.deepcopy(result))
+    return result
 
 
 def read_saved_playlist():
