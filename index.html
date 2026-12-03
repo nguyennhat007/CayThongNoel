@@ -720,12 +720,17 @@
 
         THEMES.auto = JSON.parse(JSON.stringify(THEMES.mint));
 
+        const _savedLiteMode = localStorage.getItem('ascii_christmas_lite_mode_v1');
+        const _autoLiteDefault = _savedLiteMode === null
+            ? Boolean(navigator.deviceMemory && navigator.deviceMemory <= 3)
+            : (_savedLiteMode === 'true');
+
         const state = {
             width: window.innerWidth,
             height: window.innerHeight,
-            dpr: Math.min(window.devicePixelRatio || 1, 2),
-            renderDpr: Math.min(window.devicePixelRatio || 1, 1.35),
-            liteMode: localStorage.getItem('ascii_christmas_lite_mode_v1') === 'true',
+            dpr: _autoLiteDefault ? 1.0 : Math.min(window.devicePixelRatio || 1, 1.5),
+            renderDpr: _autoLiteDefault ? 1.0 : Math.min(window.devicePixelRatio || 1, 1.25),
+            liteMode: _autoLiteDefault,
             isPlaying: true,
             rotationSpeed: 1.0,
             bloomIntensity: 0.85,
@@ -3705,11 +3710,12 @@
                 stopAmbientSource(rainSourceNode, rainGainNode);
                 rainSourceNode = null;
                 rainGainNode = null;
+                if (!fireHearthSourceNode) cachedPinkBuffer = null;
                 return;
             }
             ensureWebAudio();
             if (!audioCtx) return;
-            if (!cachedPinkBuffer) cachedPinkBuffer = createNoiseBuffer(audioCtx, 4.0, 'pink');
+            if (!cachedPinkBuffer) cachedPinkBuffer = createNoiseBuffer(audioCtx, 2.5, 'pink');
 
             if (!rainSourceNode) {
                 const rainSrc = audioCtx.createBufferSource();
@@ -3740,12 +3746,14 @@
                 fireCrackleSourceNode = null;
                 fireHearthGainNode = null;
                 fireCrackleGainNode = null;
+                cachedCrackleBuffer = null;
+                if (!rainSourceNode) cachedPinkBuffer = null;
                 return;
             }
             ensureWebAudio();
             if (!audioCtx) return;
-            if (!cachedPinkBuffer) cachedPinkBuffer = createNoiseBuffer(audioCtx, 4.0, 'pink');
-            if (!cachedCrackleBuffer) cachedCrackleBuffer = createNoiseBuffer(audioCtx, 4.0, 'crackle');
+            if (!cachedPinkBuffer) cachedPinkBuffer = createNoiseBuffer(audioCtx, 2.5, 'pink');
+            if (!cachedCrackleBuffer) cachedCrackleBuffer = createNoiseBuffer(audioCtx, 2.5, 'crackle');
 
             if (!fireHearthSourceNode) {
                 const hearthSrc = audioCtx.createBufferSource();
@@ -5134,8 +5142,8 @@
         function updateLayout() {
             state.width = window.innerWidth;
             state.height = window.innerHeight;
-            state.dpr = Math.min(window.devicePixelRatio || 1, 2);
-            state.renderDpr = state.liteMode ? 1.0 : Math.min(window.devicePixelRatio || 1, 1.35);
+            state.dpr = state.liteMode ? 1.0 : Math.min(window.devicePixelRatio || 1, 1.5);
+            state.renderDpr = state.liteMode ? 1.0 : Math.min(window.devicePixelRatio || 1, 1.25);
 
             displayCanvas.width = Math.floor(state.width * state.dpr);
             displayCanvas.height = Math.floor(state.height * state.dpr);
@@ -5914,6 +5922,11 @@
 
         glCanvas.addEventListener('webglcontextrestored', () => {
             webglContextLost = false;
+            try { if (envRenderTarget) envRenderTarget.dispose(); } catch {}
+            try { if (pmremGenerator) pmremGenerator.dispose(); } catch {}
+            try { if (composer && composer.dispose) composer.dispose(); } catch {}
+            try { if (scene) disposeObject3D(scene); } catch {}
+            try { if (renderer) renderer.dispose(); } catch {}
             pmremGenerator = null;
             envRenderTarget = null;
             composer = null;
@@ -5942,6 +5955,18 @@
                 lastTime = performance.now();
                 rafId = requestAnimationFrame(animate);
             }
+        });
+
+        window.addEventListener('pagehide', () => {
+            if (rafId !== null) {
+                cancelAnimationFrame(rafId);
+                rafId = null;
+            }
+            try { if (envRenderTarget) envRenderTarget.dispose(); } catch {}
+            try { if (pmremGenerator) pmremGenerator.dispose(); } catch {}
+            try { if (composer && composer.dispose) composer.dispose(); } catch {}
+            try { if (scene) disposeObject3D(scene); } catch {}
+            try { if (renderer) renderer.dispose(); } catch {}
         });
 
         window.onload = function () {

@@ -1,5 +1,6 @@
 import base64
 import copy
+import gc
 import importlib.util
 import json
 import mimetypes
@@ -52,7 +53,7 @@ def get_ssl_context():
     return ssl.create_default_context()
 
 
-def http_get_text(url: str, timeout: float = 5.0) -> str:
+def http_get_text(url: str, timeout: float = 5.0, max_bytes: int = 2 * 1024 * 1024) -> str:
     req = urllib.request.Request(
         url,
         headers={
@@ -60,7 +61,7 @@ def http_get_text(url: str, timeout: float = 5.0) -> str:
         },
     )
     with urllib.request.urlopen(req, context=get_ssl_context(), timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+        return resp.read(max_bytes).decode("utf-8", errors="replace")
 
 
 def parse_lrc_text(lrc_text: str):
@@ -476,51 +477,66 @@ def normalize_cookies_content(raw_cookies: str):
     })
 
 
+_COOKIE_CACHE = {"raw": None, "meta": {"cookieFormat": "none", "cookieLines": 0, "cookieAuthed": False}, "path": None}
+_COOKIE_LOCK = threading.Lock()
+
+
+def _read_raw_cookies_env() -> str:
+    raw_cookies = os.environ.get("YOUTUBE_COOKIES") or ""
+    if not raw_cookies.strip():
+        b64_cookies = os.environ.get("YOUTUBE_COOKIES_B64") or ""
+        if b64_cookies.strip():
+            try:
+                raw_cookies = base64.b64decode(b64_cookies.strip()).decode("utf-8", errors="replace")
+            except Exception:
+                raw_cookies = ""
+    return raw_cookies
+
+
 def get_cookie_meta():
     local_file = BASE_DIR / "cookies.txt"
     if local_file.exists() and local_file.stat().st_size > 20:
         _, meta = normalize_cookies_content(local_file.read_text(encoding="utf-8", errors="replace"))
         return meta
-    raw_cookies = os.environ.get("YOUTUBE_COOKIES") or ""
-    if not raw_cookies.strip():
-        b64_cookies = os.environ.get("YOUTUBE_COOKIES_B64") or ""
-        if b64_cookies.strip():
-            try:
-                raw_cookies = base64.b64decode(b64_cookies.strip()).decode("utf-8", errors="replace")
-            except Exception:
-                raw_cookies = ""
+    raw_cookies = _read_raw_cookies_env()
+    with _COOKIE_LOCK:
+        if _COOKIE_CACHE["raw"] == raw_cookies:
+            return dict(_COOKIE_CACHE["meta"])
     _, meta = normalize_cookies_content(raw_cookies)
     return meta
 
 
 def get_cookiefile_path():
-    """Trả về đường dẫn cookies.txt từ tệp nội bộ hoặc biến môi trường Render (YOUTUBE_COOKIES / YOUTUBE_COOKIES_B64)."""
+    """Trả về đường dẫn cookies.txt từ tệp nội bộ hoặc biến môi trường Render (cache tránh ghi đĩa lặp lại)."""
     local_file = BASE_DIR / "cookies.txt"
     if local_file.exists() and local_file.stat().st_size > 20:
         return str(local_file)
 
-    raw_cookies = os.environ.get("YOUTUBE_COOKIES") or ""
-    if not raw_cookies.strip():
-        b64_cookies = os.environ.get("YOUTUBE_COOKIES_B64") or ""
-        if b64_cookies.strip():
-            try:
-                raw_cookies = base64.b64decode(b64_cookies.strip()).decode("utf-8", errors="replace")
-            except Exception:
-                raw_cookies = ""
+    raw_cookies = _read_raw_cookies_env()
+    with _COOKIE_LOCK:
+        cached_path = _COOKIE_CACHE["path"]
+        if _COOKIE_CACHE["raw"] == raw_cookies:
+            if cached_path and Path(cached_path).exists():
+                return cached_path
+            if not raw_cookies.strip():
+                return None
 
-    normalized, meta = normalize_cookies_content(raw_cookies)
-    if normalized and meta["cookieLines"] > 0:
-        tmp_path = Path(tempfile.gettempdir()) / "yt_cookies_runtime.txt"
-        fd, staging = tempfile.mkstemp(prefix="yt_ck_", suffix=".txt", dir=tempfile.gettempdir())
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(normalized)
-        try:
-            os.chmod(staging, 0o600)
-        except Exception:
-            pass
-        os.replace(staging, tmp_path)
-        return str(tmp_path)
-    return None
+        normalized, meta = normalize_cookies_content(raw_cookies)
+        if normalized and meta["cookieLines"] > 0:
+            tmp_path = Path(tempfile.gettempdir()) / "yt_cookies_runtime.txt"
+            fd, staging = tempfile.mkstemp(prefix="yt_ck_", suffix=".txt", dir=tempfile.gettempdir())
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(normalized)
+            try:
+                os.chmod(staging, 0o600)
+            except Exception:
+                pass
+            os.replace(staging, tmp_path)
+            _COOKIE_CACHE.update({"raw": raw_cookies, "meta": meta, "path": str(tmp_path)})
+            return str(tmp_path)
+
+        _COOKIE_CACHE.update({"raw": raw_cookies, "meta": meta, "path": None})
+        return None
 
 
 HAS_LOCAL_EJS = importlib.util.find_spec("yt_dlp_ejs") is not None
@@ -842,6 +858,9 @@ def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklis
     if info.get("subtitles"):
         lyrics = extract_youtube_captions(info, auto_only=False)
 
+    del info, formats, direct_audio_only, direct_playable, audio_only, fallback_playable, ordered_candidates
+    gc.collect()
+
     return {
         "kind": "single",
         "id": base_id,
@@ -926,6 +945,9 @@ def extract_youtube_playlist(url: str, max_items: int = 30):
     if not items:
         raise RuntimeError("Playlist không có video công khai nào phát được.")
 
+    del info, raw_entries
+    gc.collect()
+
     return {
         "kind": "playlist",
         "playlistTitle": playlist_title,
@@ -937,7 +959,7 @@ EXTRACT_CACHE = {}
 EXTRACT_CACHE_LOCK = threading.Lock()
 EXTRACT_CACHE_TTL_SEC = 1800
 EMBED_CACHE_TTL_SEC = 180
-EXTRACT_CACHE_MAX_ITEMS = 128
+EXTRACT_CACHE_MAX_ITEMS = 40
 
 
 def extract_youtube_video_id(url: str) -> str:
@@ -1041,7 +1063,17 @@ def build_youtube_embed_fallback(url: str, video_id: str, reason: str = "", manu
 SEARCH_CACHE = {}
 SEARCH_CACHE_LOCK = threading.Lock()
 SEARCH_CACHE_TTL_SEC = 1800
-SEARCH_CACHE_MAX_ITEMS = 64
+SEARCH_CACHE_MAX_ITEMS = 24
+
+
+def _purge_and_store(cache: dict, key, value, expires_at: float, max_items: int, now: float):
+    expired = [k for k, (exp, _) in cache.items() if exp <= now]
+    for k in expired:
+        cache.pop(k, None)
+    while len(cache) >= max_items:
+        oldest_k = min(cache, key=lambda k: cache[k][0])
+        cache.pop(oldest_k, None)
+    cache[key] = (expires_at, copy.deepcopy(value))
 
 
 def search_youtube_songs(query: str, limit: int = 5):
@@ -1140,13 +1172,12 @@ def search_youtube_songs(query: str, limit: int = 5):
                     break
         except Exception as exc:
             raise RuntimeError(f"Không tìm thấy bài hát: {exc}") from exc
+        finally:
+            gc.collect()
 
     if results:
         with SEARCH_CACHE_LOCK:
-            if len(SEARCH_CACHE) >= SEARCH_CACHE_MAX_ITEMS:
-                oldest_k = min(SEARCH_CACHE, key=lambda k: SEARCH_CACHE[k][0])
-                SEARCH_CACHE.pop(oldest_k, None)
-            SEARCH_CACHE[cache_key] = (now + SEARCH_CACHE_TTL_SEC, copy.deepcopy(results))
+            _purge_and_store(SEARCH_CACHE, cache_key, results, now + SEARCH_CACHE_TTL_SEC, SEARCH_CACHE_MAX_ITEMS, now)
     return results
 
 
@@ -1190,10 +1221,7 @@ def extract_youtube_resource(url: str, mode: str = "auto", split_chapters: bool 
 
     ttl = EMBED_CACHE_TTL_SEC if result.get("embedFallback") else EXTRACT_CACHE_TTL_SEC
     with EXTRACT_CACHE_LOCK:
-        if len(EXTRACT_CACHE) >= EXTRACT_CACHE_MAX_ITEMS:
-            oldest_key = min(EXTRACT_CACHE, key=lambda k: EXTRACT_CACHE[k][0])
-            EXTRACT_CACHE.pop(oldest_key, None)
-        EXTRACT_CACHE[cache_key] = (now + ttl, copy.deepcopy(result))
+        _purge_and_store(EXTRACT_CACHE, cache_key, result, now + ttl, EXTRACT_CACHE_MAX_ITEMS, now)
     return result
 
 
@@ -1440,7 +1468,7 @@ class ChristmasMusicHandler(BaseHTTPRequestHandler):
                 ctype = (upstream.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
                 if not (ctype.startswith("image/") or ctype == "application/octet-stream"):
                     return self.send_json(400, {"error": "Nội dung trả về không phải hình ảnh."})
-                data = upstream.read(5 * 1024 * 1024)
+                data = upstream.read(2 * 1024 * 1024)
                 self.send_response(200)
                 self.send_header("Content-Type", ctype if ctype.startswith("image/") else "image/jpeg")
                 self.send_header("Content-Length", str(len(data)))
@@ -1502,14 +1530,18 @@ class ChristmasMusicHandler(BaseHTTPRequestHandler):
                         break
                     self.wfile.write(chunk)
         else:
-            data = target.read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", mime)
             self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Content-Length", str(size))
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
-            self.wfile.write(data)
+            with target.open("rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
 
 
 class QuietThreadingHTTPServer(ThreadingHTTPServer):
