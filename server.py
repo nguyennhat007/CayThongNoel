@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import ssl
+import sys
 import sysconfig
 import tempfile
 import time
@@ -428,7 +429,18 @@ def detect_js_runtimes():
     return (None, None)
 
 
-def build_base_ydl_opts(cookie_path=None, youtube_clients=None):
+class _SilentYdlLogger:
+    def debug(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        pass
+
+
+def build_base_ydl_opts(cookie_path=None, youtube_clients=None, player_skip=None, silent=False):
     opts = {
         "quiet": True,
         "no_warnings": True,
@@ -437,10 +449,17 @@ def build_base_ydl_opts(cookie_path=None, youtube_clients=None):
             "youtubetab": {"skip": ["authcheck"]},
         },
     }
+    if silent:
+        opts["logger"] = _SilentYdlLogger()
     if not HAS_LOCAL_EJS:
         opts["remote_components"] = ["ejs:github"]
-    if youtube_clients:
-        opts["extractor_args"]["youtube"] = {"player_client": youtube_clients}
+    if youtube_clients or player_skip:
+        yt_args = {}
+        if youtube_clients:
+            yt_args["player_client"] = youtube_clients
+        if player_skip:
+            yt_args["player_skip"] = player_skip
+        opts["extractor_args"]["youtube"] = yt_args
     js_runtimes, _ = detect_js_runtimes()
     if js_runtimes:
         opts["js_runtimes"] = js_runtimes
@@ -480,14 +499,17 @@ def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklis
 
     # Thử cấu hình mặc định trước (nhanh + cho m4a/webm thuần), nếu lỗi format/player_response/cookie xoay vòng thì fallback tuần tự
     attempts = [
-        (cookie_path, None, "bestaudio[protocol^=http]/bestaudio/best[protocol^=http]/best"),
+        (cookie_path, None, "bestaudio[protocol^=http]/bestaudio/best[protocol^=http]/best", None),
     ]
     if not is_facebook:
         if cookie_path:
-            attempts.append((cookie_path, ["mweb", "tv", "web"], "best[protocol^=http]/best"))
-            attempts.append((None, ["android_vr", "visionos", "mweb"], "bestaudio[protocol^=http]/bestaudio/best[protocol^=http]/best"))
+            attempts.append((cookie_path, ["mweb", "tv", "web"], "best[protocol^=http]/best", None))
+            attempts.append((cookie_path, ["mweb", "tv"], "best[protocol^=http]/best", ["webpage"]))
+            attempts.append((None, ["android_vr", "visionos", "mweb"], "bestaudio[protocol^=http]/bestaudio/best[protocol^=http]/best", None))
+            attempts.append((None, ["tv_simply"], "best[protocol^=http]/best", None))
         else:
-            attempts.append((None, ["mweb", "android_vr"], "best[protocol^=http]/best"))
+            attempts.append((None, ["mweb", "android_vr"], "best[protocol^=http]/best", None))
+            attempts.append((None, ["tv_simply"], "best[protocol^=http]/best", None))
 
     info = None
     last_exc = None
@@ -501,8 +523,14 @@ def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklis
         "cookies are no longer valid",
     )
 
-    for idx, (att_cookie, att_clients, att_format) in enumerate(attempts):
-        ydl_opts = build_base_ydl_opts(cookie_path=att_cookie, youtube_clients=att_clients)
+    for idx, (att_cookie, att_clients, att_format, att_skip) in enumerate(attempts):
+        is_last = idx == len(attempts) - 1
+        ydl_opts = build_base_ydl_opts(
+            cookie_path=att_cookie,
+            youtube_clients=att_clients,
+            player_skip=att_skip,
+            silent=not is_last,
+        )
         ydl_opts["format"] = att_format
         ydl_opts["noplaylist"] = True
         try:
@@ -514,7 +542,7 @@ def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklis
             err_lower = str(exc).lower()
             if "not a bot" in err_lower or "sign in to confirm" in err_lower:
                 bot_exc = exc
-            if idx == len(attempts) - 1 or not any(tok in err_lower for tok in retryable_tokens):
+            if is_last or not any(tok in err_lower for tok in retryable_tokens):
                 raise (bot_exc or exc)
 
     if not info and last_exc is not None:
@@ -527,6 +555,39 @@ def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklis
         proto = (f.get("protocol") or "").lower()
         u = (f.get("url") or "").lower()
         return proto in ("http", "https", "") and ".m3u8" not in u and "manifest.googlevideo.com" not in u
+
+    def score_fmt(f):
+        ext = (f.get("ext") or "").lower()
+        ext_rank = 2 if ext == "m4a" else (1 if ext == "webm" else 0)
+        abr = f.get("abr") or f.get("tbr") or 0
+        return (ext_rank, abr)
+
+    def can_probe_stream(stream_url: str) -> bool:
+        probe_headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "*/*",
+            "Range": "bytes=0-1",
+        }
+        for p_try in range(2):
+            try:
+                with urllib.request.urlopen(
+                    urllib.request.Request(stream_url, headers=probe_headers),
+                    context=get_ssl_context(),
+                    timeout=3.5,
+                ) as pr:
+                    return pr.status < 400
+            except urllib.error.HTTPError as pe:
+                try:
+                    pe.close()
+                except Exception:
+                    pass
+                if pe.code == 403 and p_try == 0:
+                    time.sleep(0.25)
+                    continue
+                return False
+            except Exception:
+                return False
+        return False
 
     chosen = None
     formats = info.get("formats") or []
@@ -542,18 +603,27 @@ def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklis
         f for f in formats
         if f.get("url") and f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none")
     ]
-    playable_audio = direct_audio_only or direct_playable or audio_only or [
+    fallback_playable = [
         f for f in formats
         if f.get("url") and f.get("acodec") not in (None, "none")
     ]
-    if playable_audio:
-        def score_fmt(f):
-            ext = (f.get("ext") or "").lower()
-            ext_rank = 2 if ext == "m4a" else (1 if ext == "webm" else 0)
-            abr = f.get("abr") or f.get("tbr") or 0
-            return (ext_rank, abr)
 
-        chosen = max(playable_audio, key=score_fmt)
+    ordered_candidates = []
+    seen_urls = set()
+    for group in (direct_audio_only, direct_playable, audio_only, fallback_playable):
+        for fmt in sorted(group, key=score_fmt, reverse=True):
+            u = fmt.get("url")
+            if u and u not in seen_urls:
+                seen_urls.add(u)
+                ordered_candidates.append(fmt)
+
+    if ordered_candidates:
+        chosen = ordered_candidates[0]
+        if not is_facebook:
+            for cand in ordered_candidates[:6]:
+                if can_probe_stream(cand["url"]):
+                    chosen = cand
+                    break
 
     audio_url = (chosen or info).get("url")
     if not audio_url:
@@ -1009,8 +1079,16 @@ class ChristmasMusicHandler(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
 
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
+
 if __name__ == "__main__":
-    server = ThreadingHTTPServer((HOST, PORT), ChristmasMusicHandler)
+    server = QuietThreadingHTTPServer((HOST, PORT), ChristmasMusicHandler)
     print(f"Merry Christmas 2026 Server dang chay tai: http://{HOST}:{PORT}")
     print("Nhan Ctrl+C de tat server.")
     try:
