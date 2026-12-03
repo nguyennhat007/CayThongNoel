@@ -391,11 +391,14 @@ def get_cookiefile_path():
     if raw_cookies.strip():
         normalized = raw_cookies.replace("\\r\\n", "\n").replace("\\n", "\n").strip() + "\n"
         tmp_path = Path(tempfile.gettempdir()) / "yt_cookies_runtime.txt"
-        tmp_path.write_text(normalized, encoding="utf-8")
+        fd, staging = tempfile.mkstemp(prefix="yt_ck_", suffix=".txt", dir=tempfile.gettempdir())
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(normalized)
         try:
-            os.chmod(tmp_path, 0o600)
+            os.chmod(staging, 0o600)
         except Exception:
             pass
+        os.replace(staging, tmp_path)
         return str(tmp_path)
     return None
 
@@ -448,11 +451,18 @@ def build_base_ydl_opts(cookie_path=None, youtube_clients=None):
 
 def format_ytdlp_error(exc: Exception) -> str:
     msg = str(exc)
-    if "not a bot" in msg.lower() or "sign in to confirm" in msg.lower():
+    low = msg.lower()
+    if "not a bot" in low or "sign in to confirm" in low or "cookies are no longer valid" in low:
         return (
-            "YouTube yêu cầu xác thực tài khoản do IP máy chủ Cloud bị hạn chế. "
-            "Hãy xuất cookies.txt của YouTube (nên dùng tab ẩn danh/tài khoản phụ) "
-            "và dán vào biến môi trường YOUTUBE_COOKIES trên Render Dashboard."
+            "YouTube yêu cầu xác thực lại hoặc cookie đã hết hạn/bị YouTube xoay phiên. "
+            "Hãy xuất lại cookies.txt từ tab ẩn danh (tài khoản phụ, không bấm Đăng xuất rồi đóng tab) "
+            "và dán đè vào biến YOUTUBE_COOKIES trên Render Dashboard."
+        )
+    if "failed to extract any player response" in low:
+        return (
+            "YouTube tạm thời chặn lấy dữ liệu phát từ IP máy chủ Render (hoặc YOUTUBE_COOKIES đã bị vô hiệu hóa). "
+            "Bạn hãy thử xuất lại cookies.txt từ tab ẩn danh vào YOUTUBE_COOKIES trên Render, "
+            "hoặc vào Render bấm Clear build cache & deploy để cập nhật yt-dlp mới nhất."
         )
     return f"Không tách được âm thanh: {msg}"
 
@@ -468,24 +478,47 @@ def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklis
     is_facebook = bool(re.search(r"(facebook\.com|fb\.watch)", clean_url, re.IGNORECASE))
     cookie_path = None if is_facebook else get_cookiefile_path()
 
-    # Dùng client mặc định của yt-dlp trước (nhanh + cho m4a/webm thuần), chỉ fallback sang mweb/tv khi lỗi format/reload
-    ydl_opts = build_base_ydl_opts(cookie_path=cookie_path, youtube_clients=None)
-    ydl_opts["format"] = "bestaudio[protocol^=http]/bestaudio/best[protocol^=http]/best"
-    ydl_opts["noplaylist"] = True
-
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(clean_url, download=False)
-    except Exception as first_exc:
-        err_lower = str(first_exc).lower()
-        if ("requested format is not available" in err_lower or "reload" in err_lower) and not is_facebook:
-            fallback_opts = build_base_ydl_opts(cookie_path=cookie_path, youtube_clients=["mweb", "tv"])
-            fallback_opts["format"] = "best[protocol^=http]/best"
-            fallback_opts["noplaylist"] = True
-            with yt_dlp.YoutubeDL(fallback_opts) as ydl:
-                info = ydl.extract_info(clean_url, download=False)
+    # Thử cấu hình mặc định trước (nhanh + cho m4a/webm thuần), nếu lỗi format/player_response/cookie xoay vòng thì fallback tuần tự
+    attempts = [
+        (cookie_path, None, "bestaudio[protocol^=http]/bestaudio/best[protocol^=http]/best"),
+    ]
+    if not is_facebook:
+        if cookie_path:
+            attempts.append((cookie_path, ["mweb", "tv", "web"], "best[protocol^=http]/best"))
+            attempts.append((None, ["android_vr", "visionos", "mweb"], "bestaudio[protocol^=http]/bestaudio/best[protocol^=http]/best"))
         else:
-            raise
+            attempts.append((None, ["mweb", "android_vr"], "best[protocol^=http]/best"))
+
+    info = None
+    last_exc = None
+    bot_exc = None
+    retryable_tokens = (
+        "requested format is not available",
+        "reload",
+        "failed to extract any player response",
+        "not a bot",
+        "sign in to confirm",
+        "cookies are no longer valid",
+    )
+
+    for idx, (att_cookie, att_clients, att_format) in enumerate(attempts):
+        ydl_opts = build_base_ydl_opts(cookie_path=att_cookie, youtube_clients=att_clients)
+        ydl_opts["format"] = att_format
+        ydl_opts["noplaylist"] = True
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(clean_url, download=False)
+            break
+        except Exception as exc:
+            last_exc = exc
+            err_lower = str(exc).lower()
+            if "not a bot" in err_lower or "sign in to confirm" in err_lower:
+                bot_exc = exc
+            if idx == len(attempts) - 1 or not any(tok in err_lower for tok in retryable_tokens):
+                raise (bot_exc or exc)
+
+    if not info and last_exc is not None:
+        raise (bot_exc or last_exc)
 
     if not info:
         raise RuntimeError("Không lấy được thông tin từ video này.")
