@@ -2895,16 +2895,34 @@
             if (!location.protocol.startsWith('http')) {
                 throw new Error('Hãy chạy Chay_Web_Noel.bat (hoặc python server.py) rồi mở http://127.0.0.1:8765 để tách link nhạc.');
             }
-            const resp = await fetch('/api/youtube', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ url: youtubeUrl, mode, tracklist })
-            });
-            const data = await resp.json();
-            if (!resp.ok || data.error) {
-                throw new Error(data.error || 'Không tách được âm thanh từ link này.');
+            for (let attempt = 0; attempt < 2; attempt++) {
+                const resp = await fetch('/api/youtube', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ url: youtubeUrl, mode, tracklist })
+                });
+                const rawText = await resp.text();
+                let data = null;
+                try {
+                    data = rawText ? JSON.parse(rawText) : null;
+                } catch {
+                    data = null;
+                }
+                if (!data) {
+                    const isTransientGateway = resp.status === 502 || resp.status === 503 || resp.status === 504;
+                    if (isTransientGateway && attempt === 0) {
+                        await new Promise(r => setTimeout(r, 2500));
+                        continue;
+                    }
+                    throw new Error(
+                        `Máy chủ đang cập nhật/khởi động hoặc quá thời gian xử lý (HTTP ${resp.status}). Hãy đợi ~15–30 giây rồi bấm lại nhé.`
+                    );
+                }
+                if (!resp.ok || data.error) {
+                    throw new Error(data.error || 'Không tách được âm thanh từ link này.');
+                }
+                return data;
             }
-            return data;
         }
 
         function writePlaylistLocalStorage(persistable) {

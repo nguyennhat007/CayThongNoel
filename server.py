@@ -497,19 +497,16 @@ def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklis
     is_facebook = bool(re.search(r"(facebook\.com|fb\.watch)", clean_url, re.IGNORECASE))
     cookie_path = None if is_facebook else get_cookiefile_path()
 
-    # Thử cấu hình mặc định trước (nhanh + cho m4a/webm thuần), nếu lỗi format/player_response/cookie xoay vòng thì fallback tuần tự
+    # Giữ tối đa 3 lần thử gọn để không vượt timeout Render khi fallback
     attempts = [
         (cookie_path, None, "bestaudio[protocol^=http]/bestaudio/best[protocol^=http]/best", None),
     ]
     if not is_facebook:
         if cookie_path:
-            attempts.append((cookie_path, ["mweb", "tv", "web"], "best[protocol^=http]/best", None))
             attempts.append((cookie_path, ["mweb", "tv"], "best[protocol^=http]/best", ["webpage"]))
-            attempts.append((None, ["android_vr", "visionos", "mweb"], "bestaudio[protocol^=http]/bestaudio/best[protocol^=http]/best", None))
-            attempts.append((None, ["tv_simply"], "best[protocol^=http]/best", None))
+            attempts.append((None, ["android_vr", "visionos", "tv_simply"], "bestaudio[protocol^=http]/bestaudio/best[protocol^=http]/best", None))
         else:
-            attempts.append((None, ["mweb", "android_vr"], "best[protocol^=http]/best", None))
-            attempts.append((None, ["tv_simply"], "best[protocol^=http]/best", None))
+            attempts.append((None, ["mweb", "tv_simply"], "best[protocol^=http]/best", None))
 
     info = None
     last_exc = None
@@ -573,7 +570,7 @@ def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklis
                 with urllib.request.urlopen(
                     urllib.request.Request(stream_url, headers=probe_headers),
                     context=get_ssl_context(),
-                    timeout=3.5,
+                    timeout=2.5,
                 ) as pr:
                     return pr.status < 400
             except urllib.error.HTTPError as pe:
@@ -620,7 +617,7 @@ def extract_youtube_audio(url: str, split_chapters: bool = True, manual_tracklis
     if ordered_candidates:
         chosen = ordered_candidates[0]
         if not is_facebook:
-            for cand in ordered_candidates[:6]:
+            for cand in ordered_candidates[:4]:
                 if can_probe_stream(cand["url"]):
                     chosen = cand
                     break
